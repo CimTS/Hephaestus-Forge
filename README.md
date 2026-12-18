@@ -42,7 +42,7 @@ hephaestus edit --goal "add a docstring to parse()" \
   --allow src/parser.py --model-url http://127.0.0.1:8080/v1 --model <model-name>
 
 # Offline: apply a saved edit set without calling any model
-hephaestus apply --edits edits.json --allow calc.py --patch-out change.patch --no-commit
+hephaestus apply --edits edits.json --allow calc.py --patch-out /tmp/change.patch --no-commit
 ```
 
 The model sees the goal, the list of allowed files, and the current contents of the existing allowed
@@ -82,7 +82,7 @@ listed as omitted). Allowed files that do not exist yet are listed as creatable.
 | `--timeout SEC` | Model request timeout in seconds (default: 300). |
 | `--dry-run` | Validate and preview only; write nothing to the repository and do not commit. |
 | `--no-commit` | Apply the edits but leave them uncommitted in the working tree. |
-| `--patch-out FILE` | Also write the edits as a git-style unified diff (without `index` lines) to FILE. Works with `--dry-run`. |
+| `--patch-out FILE` | Also write the edits as a Git-compatible unified diff (without `index` lines) to FILE. Must be outside the target repository, not inside `.git`, and not a symlink. Works with `--dry-run` (writes only FILE; repository stays untouched). |
 | `--json` | Print a JSON receipt on stdout. |
 
 ### `hephaestus apply`
@@ -103,8 +103,11 @@ Applies a saved JSON edit set with exactly the same validation, with no model ca
 
 Unless `--no-commit` or `--dry-run` is set, the changed files are committed as one commit with author
 and committer `hephaestus <hephaestus@localhost>` (signing disabled) and message
-`hephaestus: <goal summary>` (first 60 characters of the goal). Repository commit hooks run normally;
-if the commit fails, the edits are reverted and the command exits 2.
+`hephaestus: <goal summary>` (first 60 characters of the goal). Repository commit hooks run normally. If the commit fails, both working-tree files (bytes and
+permissions) and the git index are restored and the command exits 2. After a successful commit,
+Hephaestus verifies that the committed file set, committed bytes, and post-commit worktree status
+match the planned edits; if a hook widens scope, mutates content, or leaves the tree dirty, the
+commit is rolled back and the command exits 2.
 
 ## Exit codes
 
@@ -132,7 +135,9 @@ With `--json`, stdout is one JSON object:
 }
 ```
 
-`status` is `applied`, `dry_run`, `rejected`, `model_error` or `error`. `commit_sha` is `null` when nothing
+`status` is `applied`, `dry_run`, `rejected`, `model_error`, `error` or `partial_error` (only if a
+commit already succeeded and final `--patch-out` export failed, in which case `commit_sha` and
+`files_changed` report what landed). `commit_sha` is `null` when nothing
 was committed; `patch_out` is the path written by `--patch-out` or `null`. For `apply`, `metrics` only has
 `elapsed_ms`. With `--no-think` on native Ollama, `metrics.think` is `false`.
 
@@ -155,14 +160,21 @@ was committed; `patch_out` is the path written by `--patch-out` or `null`. For `
   already-written files are restored to their original bytes and permissions, and newly created files
   and directories are removed. A failed rollback is reported explicitly. A killed process or power
   loss mid-write cannot be rolled back.
-- **Clean tree.** The command refuses to run on a repository with uncommitted or untracked changes,
-  so the resulting commit or patch contains only the edits.
+- **Clean tree & exclusive access.** The command refuses to run on a repository with uncommitted or
+  untracked changes. It snapshots `HEAD`, the index tree, and all `--allow` target identities at
+  start and rechecks them after inference and before writing, refusing stale plans (exit 2) if the
+  repository changed concurrently. Exclusive access to the worktree is expected during a run.
+- **Safe patch output.** `--patch-out` is validated and staged before any repository mutation,
+  refuses destinations inside the target repository or `.git` metadata and symlink targets, and
+  generates Git-compatible diffs preserving LF line semantics (including lone CR, `\u2028`, CRLF,
+  and special filenames).
 
 ## Limitations
 
 - Single-shot: one model call, no retries, no test runs, no repository exploration. If the model
   returns bad edits, the command exits 1 or 3 and the caller decides whether to try again.
-- Only UTF-8 text files are supported; edits replace exact text (no fuzzy matching).
+- Only valid UTF-8 text files without NUL bytes are supported across both `edit` and `apply` (unpaired
+  surrogates and NUL bytes are rejected before any filesystem write); edits replace exact text (no fuzzy matching).
 - Files cannot be deleted or renamed.
 - `--no-think` only affects native Ollama; thinking output from other servers is not stripped.
 - Plain `http://` only; `https://` URLs are refused.
@@ -180,8 +192,8 @@ mark-skeptic --base HEAD~1 --head HEAD --allowed-files src/app.py ...
 
 # Or a patch file, leaving the working tree uncommitted
 hephaestus edit --goal "..." --allow src/app.py --model-url http://127.0.0.1:11434 --model <model-name> \
-  --no-commit --patch-out change.patch
-mark-skeptic --base HEAD --patch change.patch --allowed-files src/app.py ...
+  --no-commit --patch-out /tmp/change.patch
+mark-skeptic --base HEAD --patch /tmp/change.patch --allowed-files src/app.py ...
 ```
 
 See the Mark-III-Gate documentation for its full options and verdict exit codes.

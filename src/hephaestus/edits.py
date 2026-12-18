@@ -1,7 +1,6 @@
 """Strict parsing, validation and atomic application of structured search/replace edits."""
 from __future__ import annotations
 
-import difflib
 import json
 import os
 import re
@@ -10,6 +9,8 @@ import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
+
+from hephaestus import gitutil
 
 MAX_EDITS = 32
 FENCE_RE = re.compile(r"\x60\x60\x60(?:json)?\s*(\{.*?\})\s*\x60\x60\x60", re.DOTALL)
@@ -89,6 +90,15 @@ def safe_target_path(root: Path, rel: str, allowed_files: Sequence[str]) -> Path
     return target
 
 
+def _verify_no_symlinks(root: Path, target: Path) -> None:
+    rel = target.relative_to(root)
+    cur = root
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise EditError(f"refused symlinked path: {rel.as_posix()}")
+
+
 def _check_fs_conflicts(root: Path, targets: list[Path]) -> None:
     target_set = set(targets)
     for target in targets:
@@ -106,18 +116,34 @@ def _check_fs_conflicts(root: Path, targets: list[Path]) -> None:
             cur = cur.parent
 
 
-def _read_text(path: Path, label: str) -> str:
+def _validate_text(text: str, label: str) -> bytes:
+    if "\x00" in text:
+        raise EditError(f"{label} contains NUL bytes (binary files are not supported)")
     try:
-        return path.read_bytes().decode("utf-8")
+        return text.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise EditError(f"{label} contains invalid Unicode that cannot be encoded as UTF-8") from exc
+
+
+def _read_text(path: Path, label: str) -> tuple[str, bytes, int]:
+    raw = path.read_bytes()
+    if b"\x00" in raw:
+        raise EditError(f"{label} contains NUL bytes (binary files are not supported)")
+    try:
+        text = raw.decode("utf-8", errors="strict")
     except UnicodeDecodeError as exc:
         raise EditError(f"{label} is not UTF-8 text") from exc
+    return text, raw, stat.S_IMODE(path.stat().st_mode)
 
 
 @dataclass
 class StagedEdits:
     root: Path
-    staged: dict[Path, str] = field(default_factory=dict)      # target -> new text
+    staged: dict[Path, str] = field(default_factory=dict)            # target -> new text
     originals: dict[Path, str | None] = field(default_factory=dict)  # target -> old text (None = new file)
+    staged_bytes: dict[Path, bytes] = field(default_factory=dict)    # target -> validated UTF-8 bytes
+    original_bytes: dict[Path, bytes] = field(default_factory=dict)  # target -> original raw bytes
+    original_modes: dict[Path, int] = field(default_factory=dict)    # target -> original file mode
     edits: int = 0
 
     @property
@@ -158,16 +184,21 @@ def stage_edits(root: Path, payload: object, allowed_files: Sequence[str]) -> St
                 raise EditError(f"edit[{idx}] duplicate creation: {item['path']} is already staged")
             if target.exists():
                 raise EditError(f"edit[{idx}] 'content' is for new files only; target already exists: {item['path']}")
+            _validate_text(item["content"], item["path"])
             staged[target] = item["content"]
             result.originals[target] = None
         elif has_old or has_new:
             if not isinstance(item.get("old"), str) or not isinstance(item.get("new"), str):
                 raise EditError(f"edit[{idx}] requires string 'old' and 'new'")
+            _validate_text(item["old"], item["path"])
+            _validate_text(item["new"], item["path"])
             if target in staged:
                 current = staged[target]
             elif target.is_file():
-                current = _read_text(target, item["path"])
+                current, raw_orig, mode = _read_text(target, item["path"])
                 result.originals[target] = current
+                result.original_bytes[target] = raw_orig
+                result.original_modes[target] = mode
             else:
                 raise EditError(f"edit[{idx}] target file does not exist: {item['path']}")
             old = item["old"]
@@ -180,29 +211,80 @@ def stage_edits(root: Path, payload: object, allowed_files: Sequence[str]) -> St
         else:
             raise EditError(f"edit[{idx}] needs either ('old', 'new') or 'content'")
     _check_fs_conflicts(root, list(staged))
+    for target, text in staged.items():
+        rel = target.relative_to(root).as_posix()
+        result.staged_bytes[target] = _validate_text(text, rel)
     result.edits = len(edits)
     if not result.changed:
         raise EditError("edits produced no change")
     return result
 
 
+def _clean_git_diff_header(raw: bytes, is_new: bool) -> bytes:
+    """Normalize git diff --no-index header (fix /dev/null a/ prefix and strip index line)."""
+    lines = raw.split(b"\n")
+    out: list[bytes] = []
+    in_header = True
+    for idx, line in enumerate(lines):
+        if in_header:
+            if idx == 0 and is_new and line.startswith(b"diff --git "):
+                rest = line[len(b"diff --git "):]
+                if rest.startswith(b'"b/'):
+                    line = b'diff --git "a/' + rest[3:]
+                elif rest.startswith(b"b/"):
+                    line = b"diff --git a/" + rest[2:]
+            if line.startswith(b"index "):
+                continue
+            if line.startswith((b"--- ", b"@@ ")):
+                in_header = False
+        out.append(line)
+    return b"\n".join(out)
+
+
 def render_patch(staged: StagedEdits) -> str:
-    """Unified diff of the staged result (works for dry runs, before anything is written)."""
-    chunks: list[str] = []
-    for target in sorted(staged.changed, key=lambda p: p.relative_to(staged.root).as_posix()):
-        rel = target.relative_to(staged.root).as_posix()
-        old = staged.originals.get(target)
-        new = staged.staged[target]
-        chunks.append(f"diff --git a/{rel} b/{rel}\n")
-        if old is None:
-            chunks.append("new file mode 100644\n")
-        old_lines = [] if old is None else old.splitlines(keepends=True)
-        new_lines = new.splitlines(keepends=True)
-        diff = list(difflib.unified_diff(old_lines, new_lines, fromfile="/dev/null" if old is None else f"a/{rel}",
-                                         tofile=f"b/{rel}", lineterm="\n"))
-        for line in diff:
-            chunks.append(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n")
-    return "".join(chunks)
+    """Git-compatible unified diff of the staged result (side-effect-free for dry runs)."""
+    env = {
+        **os.environ,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_TERMINAL_PROMPT": "0",
+        "LC_ALL": "C",
+    }
+    chunks: list[bytes] = []
+    with tempfile.TemporaryDirectory(prefix="hephaestus-diff-") as td:
+        tmp_root = Path(td)
+        for target in sorted(staged.changed, key=lambda p: p.relative_to(staged.root).as_posix()):
+            rel = target.relative_to(staged.root).as_posix()
+            old = staged.originals.get(target)
+            new_bytes = staged.staged_bytes.get(target)
+            if new_bytes is None:
+                new_bytes = _validate_text(staged.staged[target], rel)
+            dst_path = tmp_root / "b" / rel
+            dst_path.parent.mkdir(parents=True, exist_ok=True)
+            dst_path.write_bytes(new_bytes)
+            if old is None:
+                src_arg = "/dev/null"
+            else:
+                old_bytes = staged.original_bytes.get(target)
+                if old_bytes is None:
+                    old_bytes = old.encode("utf-8", errors="strict")
+                src_path = tmp_root / "a" / rel
+                src_path.parent.mkdir(parents=True, exist_ok=True)
+                src_path.write_bytes(old_bytes)
+                src_arg = f"a/{rel}"
+            res = gitutil.git_bytes(
+                tmp_root,
+                "diff", "--no-index", "--no-ext-diff", "--no-color",
+                "--src-prefix=", "--dst-prefix=", "--", src_arg, f"b/{rel}",
+                check=False,
+                env=env,
+            )
+            if res.returncode not in (0, 1):
+                stderr = res.stderr.decode("utf-8", errors="replace").strip()
+                raise EditError(f"failed to render diff for {rel}: {stderr[:200]}")
+            chunks.append(_clean_git_diff_header(res.stdout, is_new=(old is None)))
+    return b"".join(chunks).decode("utf-8", errors="strict")
 
 
 def _write_temp_sibling(target: Path, data: bytes, mode: int | None) -> Path:
@@ -213,30 +295,41 @@ def _write_temp_sibling(target: Path, data: bytes, mode: int | None) -> Path:
             handle.write(data)
         if mode is not None:
             os.chmod(tmp, mode)
-    except OSError:
+    except Exception:
         tmp.unlink(missing_ok=True)
         raise
     return tmp
 
 
 def write_staged(staged: StagedEdits) -> None:
-    """Write validated edits with rollback on any OSError.
+    """Write validated edits with rollback on any failure.
 
-    Existing targets' bytes and permission bits are snapshotted first. On failure, replaced targets are
-    restored, newly created files/dirs/temp files are removed, and unrelated files are never touched.
-    A failed rollback is reported explicitly. SIGKILL or power loss cannot be rolled back.
+    All payloads are validated and encoded before any filesystem mutation. Existing targets' bytes
+    and permission bits are snapshotted first. On failure, replaced targets are restored, newly
+    created files/dirs and temp siblings are removed, and rollback failures are surfaced explicitly.
     """
     root = staged.root
     targets = {t: staged.staged[t] for t in staged.changed}
+    if not targets:
+        return
+    encoded: dict[Path, bytes] = {}
+    for target, text in targets.items():
+        rel = target.relative_to(root).as_posix()
+        _verify_no_symlinks(root, target)
+        encoded[target] = staged.staged_bytes[target] if target in staged.staged_bytes else _validate_text(text, rel)
+
     originals: dict[Path, tuple[bytes, int]] = {}
     for target in targets:
         if target.is_file():
-            originals[target] = (target.read_bytes(), stat.S_IMODE(target.stat().st_mode))
+            orig_bytes = staged.original_bytes.get(target, target.read_bytes())
+            orig_mode = staged.original_modes.get(target, stat.S_IMODE(target.stat().st_mode))
+            originals[target] = (orig_bytes, orig_mode)
     created_dirs: list[Path] = []
     prepared: list[tuple[Path, Path]] = []
     applied: list[Path] = []
     try:
-        for target, text in targets.items():
+        for target, data in encoded.items():
+            _verify_no_symlinks(root, target)
             missing: list[Path] = []
             cur = target.parent
             while cur != root and not cur.exists():
@@ -246,11 +339,12 @@ def write_staged(staged: StagedEdits) -> None:
                 directory.mkdir()
                 created_dirs.append(directory)
             mode = originals[target][1] if target in originals else None
-            prepared.append((target, _write_temp_sibling(target, text.encode("utf-8"), mode)))
+            prepared.append((target, _write_temp_sibling(target, data, mode)))
         for target, tmp in prepared:
+            _verify_no_symlinks(root, target)
             os.replace(tmp, target)
             applied.append(target)
-    except OSError as exc:
+    except Exception as exc:
         rollback_errors: list[str] = []
         applied_set = set(applied)
         for target, tmp in prepared:
@@ -284,8 +378,7 @@ def write_staged(staged: StagedEdits) -> None:
 
 
 def restore_originals(staged: StagedEdits) -> None:
-    """Undo written edits (used when a later step such as the commit fails)."""
-    undo = StagedEdits(staged.root)
+    """Undo written edits, preserving original bytes and permission bits."""
     for target in staged.changed:
         old = staged.originals.get(target)
         if old is None:
@@ -295,7 +388,11 @@ def restore_originals(staged: StagedEdits) -> None:
                 cur.rmdir()
                 cur = cur.parent
         else:
-            undo.staged[target] = old
-            undo.originals[target] = staged.staged[target]
-    if undo.staged:
-        write_staged(undo)
+            orig_bytes = staged.original_bytes.get(target, old.encode("utf-8", errors="strict"))
+            orig_mode = staged.original_modes.get(target)
+            rb_tmp = _write_temp_sibling(target, orig_bytes, orig_mode)
+            try:
+                os.replace(rb_tmp, target)
+            except OSError:
+                rb_tmp.unlink(missing_ok=True)
+                raise

@@ -11,7 +11,7 @@ repo, run tests, or retry, so you choose the files and check the result.
 
 ## Before you run
 
-- Work in a git repository with a clean working tree (commit or stash other changes first).
+- Work in a git repository with a clean working tree (commit or stash other changes first) and exclusive access during the run (concurrent repo edits refuse the stale plan with exit 2).
 - Decide exactly which files may change. Pass each one with `--allow` (repository-relative paths).
   Allowed files that do not exist yet may be created.
 
@@ -27,15 +27,15 @@ hephaestus edit --repo . --goal "<plain description of the change>" \
 hephaestus edit --goal "<change>" --allow <file1> \
   --model-url http://127.0.0.1:8080/v1 --model <model-name> --json
 
-# Preview without writing anything
+# Preview without modifying the repository (writes only the external patch file)
 hephaestus edit --goal "<change>" --allow <file1> \
-  --model-url http://127.0.0.1:11434 --model <model-name> --dry-run --patch-out preview.patch
+  --model-url http://127.0.0.1:11434 --model <model-name> --dry-run --patch-out /tmp/preview.patch
 
 # Apply a saved edit set offline (no model call)
-hephaestus apply --edits edits.json --allow <file1> --no-commit --patch-out change.patch
+hephaestus apply --edits edits.json --allow <file1> --no-commit --patch-out /tmp/change.patch
 ```
 
-Useful flags: `--no-commit` (leave edits uncommitted), `--patch-out FILE` (write the diff),
+Useful flags: `--no-commit` (leave edits uncommitted), `--patch-out FILE` (write a Git-compatible diff to a path outside the repo, not a symlink),
 `--no-think` (native Ollama only), `--allow-lan` (allow private LAN IP addresses; public hosts stay
 refused), `--timeout SEC` (default 300).
 
@@ -45,7 +45,7 @@ refused), `--timeout SEC` (default 300).
 |---|---|---|
 | 0 | Edits applied, or valid dry-run preview | Review the diff, then run the project's tests. |
 | 1 | Edits rejected (out of scope, unsafe path, `old` not matched exactly once, no-op, write failure rolled back) | Read `detail`; nothing was changed. Rephrase the goal or adjust `--allow` only if the task really needs it. |
-| 2 | Usage error, disallowed model URL, dirty or non-git repository, bad `--edits` file, commit failure | Fix the input or repository state and re-run. |
+| 2 | Usage error, unsafe `--patch-out`, disallowed model URL, dirty/concurrently modified/non-git repo, bad `--edits` file, commit or hook-scope failure | Fix the input or repository state and re-run (if `status` is `partial_error`, check `commit_sha` before retrying). |
 | 3 | Model unreachable, timed out, HTTP error, or invalid response | Check the model server and URL; retry or report. |
 
 With `--json`, stdout holds a receipt with `status`, `edits_applied`, `files_changed`, `commit_sha`,
