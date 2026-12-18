@@ -172,15 +172,76 @@ def _committed_files(root: Path, base_head: str | None, sha: str) -> list[str]:
     return sorted(part.decode("utf-8", errors="surrogateescape") for part in out.split(b"\x00") if part)
 
 
-def _rollback_divergent_commit(root: Path, base_head: str, paths: Sequence[str]) -> None:
-    git(root, "reset", "--mixed", "-q", base_head)
-    for rel in sorted(set(paths)):
-        in_base = git(root, "cat-file", "-e", f"{base_head}:{rel}", check=False).returncode == 0
+class IncompleteRollback(GitError):
+    """Rollback after a failed or divergent commit could not be verified as complete."""
+
+    def __init__(self, detail: str, residual_paths: list[str], commit_sha: str | None,
+                 head_restored: bool):
+        super().__init__(detail)
+        self.residual_paths = residual_paths
+        self.commit_sha = commit_sha
+        self.head_restored = head_restored
+
+
+def status_paths(root: Path) -> list[str]:
+    """Sorted paths reported by git status --porcelain --untracked-files=all (rename sources included)."""
+    out = git_bytes(root, "status", "--porcelain", "-z", "--untracked-files=all").stdout
+    records = [rec for rec in out.split(b"\x00")]
+    paths: set[str] = set()
+    i = 0
+    while i < len(records):
+        rec = records[i]
+        i += 1
+        if len(rec) < 4:
+            continue
+        paths.add(rec[3:].decode("utf-8", errors="surrogateescape"))
+        if rec[0:1] in (b"R", b"C") and i < len(records) and records[i]:
+            paths.add(records[i].decode("utf-8", errors="surrogateescape"))
+            i += 1
+    return sorted(paths)
+
+
+def staged_paths(root: Path) -> list[str]:
+    """Paths whose index entry differs from HEAD (compared with the empty tree on an unborn HEAD)."""
+    out = git_bytes(root, "diff", "--cached", "--name-only", "-z").stdout
+    return sorted(part.decode("utf-8", errors="surrogateescape") for part in out.split(b"\x00") if part)
+
+
+def check_rollback(root: Path, base_head: str | None) -> tuple[bool, list[str], str | None]:
+    """Return (complete, residual_paths, current HEAD). Complete only if HEAD is back at base_head
+    (unborn when base_head is None), the index matches HEAD, and the worktree status is empty."""
+    head = head_sha(root)
+    residual = status_paths(root)
+    staged = staged_paths(root)
+    complete = head == base_head and not staged and not residual
+    return complete, sorted(set(residual) | set(staged)), head
+
+
+def rollback_head(root: Path, base_head: str | None, landed: str | None) -> None:
+    """Move HEAD back to base_head and reset the index to it, without touching the working tree.
+
+    Only acts when HEAD is still the commit this run landed, so a concurrent HEAD change is left alone.
+    """
+    if landed is None or head_sha(root) != landed:
+        return
+    if base_head is not None:
+        git(root, "reset", "--mixed", "-q", base_head, check=False)
+    else:
+        git(root, "update-ref", "-d", "HEAD", check=False)
+        if head_sha(root) is None:
+            git(root, "read-tree", "--empty", check=False)
+
+
+def _rollback_planned_worktree(root: Path, base_head: str | None, planned: Sequence[str]) -> None:
+    """Restore working-tree content of planned paths only; never touch paths outside the plan."""
+    for rel in sorted(set(planned)):
+        target = root / rel
+        in_base = base_head is not None and git(
+            root, "cat-file", "-e", f"{base_head}:{rel}", check=False).returncode == 0
         if in_base:
-            git(root, "checkout", base_head, "--", rel)
+            git(root, "checkout", base_head, "--", rel, check=False)
         else:
-            target = root / rel
-            if target.exists() or target.is_symlink():
+            if target.is_symlink() or target.is_file():
                 target.unlink(missing_ok=True)
             cur = target.parent
             while cur != root and cur.is_dir() and not any(cur.iterdir()):
@@ -188,12 +249,45 @@ def _rollback_divergent_commit(root: Path, base_head: str, paths: Sequence[str])
                 cur = cur.parent
 
 
+def finish_rollback(root: Path, base_head: str | None, planned: Sequence[str], landed: str | None,
+                    reason: str) -> None:
+    """Roll back HEAD (if this run moved it) and planned paths, then verify the rollback completely.
+
+    Raises IncompleteRollback unless HEAD, index and worktree are all back at the pre-run state.
+    """
+    rollback_head(root, base_head, landed)
+    if head_sha(root) == base_head:
+        _rollback_planned_worktree(root, base_head, planned)
+        restore_index(root, base_head, planned)
+    complete, residual, head = check_rollback(root, base_head)
+    if complete:
+        return
+    base_label = base_head[:12] if base_head is not None else "the unborn HEAD"
+    if head == base_head:
+        state = f"HEAD is back at {base_label}"
+    else:
+        state = f"HEAD is still at commit {head[:12] if head else 'none'} (not restored to {base_label})"
+    listed = ", ".join(residual) if residual else "none"
+    raise IncompleteRollback(
+        f"{reason}; rollback incomplete: {state}, but residual paths remain outside the planned "
+        f"scope and were left untouched: {listed}" if residual else
+        f"{reason}; rollback incomplete: {state}",
+        residual, None if head == base_head else head, head == base_head,
+    )
+
+
 def commit_files(root: Path, files: Sequence[str], message: str, *,
                  base_head: str | None = None,
                  expected_bytes: dict[str, bytes] | None = None) -> str:
     """Stage and commit only the listed files, verifying hooks did not widen scope or mutate content."""
-    git(root, "add", "--", *files)
-    git(root, *COMMIT_IDENTITY, "commit", "--quiet", "-m", message, "--", *files)
+    try:
+        git(root, "add", "--", *files)
+        git(root, *COMMIT_IDENTITY, "commit", "--quiet", "-m", message, "--", *files)
+    except GitError as exc:
+        landed = head_sha(root)
+        finish_rollback(root, base_head, files, landed if landed != base_head else None,
+                        f"commit failed: {exc}")
+        raise
     sha = head_sha(root)
     if sha is None:
         raise GitError("commit did not produce a HEAD")
@@ -220,14 +314,10 @@ def commit_files(root: Path, files: Sequence[str], message: str, *,
             problems.append("working tree or index left dirty after commit")
 
         if problems:
-            reason = "; ".join(problems)
-            if base_head is not None:
-                _rollback_divergent_commit(root, base_head, [*committed, *planned])
-                raise GitError(
-                    f"commit rejected: git hook diverged from planned scope ({reason}); "
-                    f"rolled back to {base_head[:12]}"
-                )
-            raise GitError(f"commit {sha[:12]} diverged from planned scope ({reason})")
+            reason = f"commit rejected: git hook diverged from planned scope ({'; '.join(problems)})"
+            finish_rollback(root, base_head, planned, sha, reason)
+            base_label = base_head[:12] if base_head is not None else "unborn HEAD"
+            raise GitError(f"{reason}; rolled back to {base_label}")
     return sha
 
 

@@ -45,11 +45,17 @@ refused), `--timeout SEC` (default 300).
 |---|---|---|
 | 0 | Edits applied, or valid dry-run preview | Review the diff, then run the project's tests. |
 | 1 | Edits rejected (out of scope, unsafe path, `old` not matched exactly once, no-op, write failure rolled back) | Read `detail`; nothing was changed. Rephrase the goal or adjust `--allow` only if the task really needs it. |
-| 2 | Usage error, unsafe `--patch-out`, disallowed model URL, dirty/concurrently modified/non-git repo, bad `--edits` file, commit or hook-scope failure | Fix the input or repository state and re-run (if `status` is `partial_error`, check `commit_sha` before retrying). |
+| 2 | Usage error, unsafe `--patch-out`, disallowed model URL, dirty/concurrently modified/non-git repo, bad `--edits` file, commit or hook-scope failure, or incomplete rollback | Fix the input or repository state and re-run (if `status` is `partial_error`, check `commit_sha` before retrying). |
 | 3 | Model unreachable, timed out, HTTP error, or invalid response | Check the model server and URL; retry or report. |
 
 With `--json`, stdout holds a receipt with `status`, `edits_applied`, `files_changed`, `commit_sha`,
 `patch_out`, `detail` and `metrics`.
+
+## Hooks and rollback
+
+- Repository commit hooks run normally by default. After each commit, Hephaestus verifies the committed files, their bytes, and the worktree status, which catches hook divergence (also for a first commit on an unborn `HEAD`).
+- A rollback is claimed complete only after `HEAD` is back at the pre-run commit (or unborn again), `git diff --cached --name-only` is empty, and `git status --porcelain --untracked-files=all` is empty.
+- Hephaestus never deletes or reverts files outside its planned `--allow` scope. If a hook leaves unrelated modified, staged, or untracked files behind, it exits 2 with `status: "incomplete_rollback"` and lists those paths in `residual_paths` in the JSON receipt. `commit_sha` is the landed commit if `HEAD` was not restored, otherwise `null`. Report this honestly and inspect the residual paths before re-running.
 
 ## Optional verification handoff
 

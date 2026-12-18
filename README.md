@@ -109,13 +109,38 @@ Hephaestus verifies that the committed file set, committed bytes, and post-commi
 match the planned edits; if a hook widens scope, mutates content, or leaves the tree dirty, the
 commit is rolled back and the command exits 2.
 
+#### Hooks and rollback
+
+Repository commit hooks run normally by default (for example secret or policy guards); they are never
+disabled. After every commit, the committed file set, committed bytes, and post-commit worktree
+status are checked, so hook divergence is caught. This also applies to the first commit in a
+repository whose `HEAD` is still unborn (no commits yet).
+
+When a commit fails or is rejected, only `HEAD` and the planned (`--allow`) paths are rolled back.
+Hephaestus never runs `git reset --hard` or `git clean`, and never deletes or reverts files outside
+its planned scope, because a hook's side effects on other files cannot be told apart from other work.
+
+A rollback is reported as complete only after all three checks pass:
+
+1. `HEAD` equals the pre-run commit (or is unborn again if it was unborn before the run),
+2. `git diff --cached --name-only` is empty (the index matches `HEAD`),
+3. `git status --porcelain --untracked-files=all` is empty.
+
+If any check fails, for example because a hook modified, staged, or created a file outside the plan,
+the command exits 2 with `status: "incomplete_rollback"`. The JSON receipt then includes
+`residual_paths`, the sorted list of paths still dirty, staged, or untracked, and `detail` says the
+rollback was incomplete and names those paths. `commit_sha` is `null` if `HEAD` was restored, or the
+actual current commit SHA if `HEAD` could not be restored. In that case `edits_applied` and
+`files_changed` describe the landed commit. Inspect and clean up the residual paths yourself before
+re-running.
+
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
 | 0 | Edits applied (and committed unless `--no-commit`), or a valid `--dry-run` preview |
 | 1 | Edits rejected: invalid edit set, scope/path violation, `old` not matched exactly once, no-op edits, or a write failure (rolled back) |
-| 2 | Usage error, disallowed model URL, repository is not a git work tree or is not clean, unreadable `--edits` file, or commit failure |
+| 2 | Usage error, disallowed model URL, repository is not a git work tree or is not clean, unreadable `--edits` file, commit failure, or incomplete rollback (`status: incomplete_rollback`) |
 | 3 | Model transport error, timeout, HTTP error, or invalid model response (including content that is not a JSON object) |
 
 ## JSON receipt
@@ -137,7 +162,7 @@ With `--json`, stdout is one JSON object:
 
 `status` is `applied`, `dry_run`, `rejected`, `model_error`, `error` or `partial_error` (only if a
 commit already succeeded and final `--patch-out` export failed, in which case `commit_sha` and
-`files_changed` report what landed). `commit_sha` is `null` when nothing
+`files_changed` report what landed). It is `incomplete_rollback` when a failed or rejected commit could not be rolled back completely (see [Hooks and rollback](#hooks-and-rollback)); that receipt also carries `residual_paths`. `commit_sha` is `null` when nothing
 was committed; `patch_out` is the path written by `--patch-out` or `null`. For `apply`, `metrics` only has
 `elapsed_ms`. With `--no-think` on native Ollama, `metrics.think` is `false`.
 

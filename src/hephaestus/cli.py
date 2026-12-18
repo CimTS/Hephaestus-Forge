@@ -241,12 +241,43 @@ def run(args: argparse.Namespace) -> tuple[dict, int]:
                 root, files, gitutil.commit_message(args.goal),
                 base_head=snapshot.head, expected_bytes=expected_bytes,
             )
+        except gitutil.IncompleteRollback as exc:
+            if staged_patch_tmp is not None:
+                staged_patch_tmp.unlink(missing_ok=True)
+            metrics["elapsed_ms"] = int((time.monotonic() - started) * 1000)
+            if exc.head_restored:
+                applied, changed = 0, []
+            else:
+                applied, changed = staged.edits, files
+            return _receipt(
+                command, "incomplete_rollback",
+                edits_applied=applied,
+                files_changed=changed,
+                commit_sha=exc.commit_sha,
+                residual_paths=exc.residual_paths,
+                detail=str(exc),
+                metrics=metrics,
+            ), EXIT_USAGE
         except gitutil.GitError:
             if staged_patch_tmp is not None:
                 staged_patch_tmp.unlink(missing_ok=True)
             if gitutil.head_sha(root) == snapshot.head:
                 restore_originals(staged)
                 gitutil.restore_index(root, snapshot.head, files)
+                complete, residual, _head = gitutil.check_rollback(root, snapshot.head)
+                if not complete:
+                    metrics["elapsed_ms"] = int((time.monotonic() - started) * 1000)
+                    listed = ", ".join(residual)
+                    return _receipt(
+                        command, "incomplete_rollback",
+                        edits_applied=0,
+                        files_changed=[],
+                        commit_sha=None,
+                        residual_paths=residual,
+                        detail=f"commit failed and rollback incomplete: residual paths remain outside the "
+                               f"planned scope and were left untouched: {listed}",
+                        metrics=metrics,
+                    ), EXIT_USAGE
             raise
 
     if staged_patch_tmp is not None and patch_dest is not None:

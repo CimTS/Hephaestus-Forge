@@ -212,13 +212,15 @@ def test_hook_staging_extra_file_is_rejected_and_rolled_back(repo, tmp_path, cap
     rc = main(apply_args(repo, write_edits(tmp_path, FIX), "--json"))
     assert rc == 2
     data = receipt(capsys)
-    assert data["status"] == "error"
+    # util.py is outside the plan: its hook-written bytes are left alone and reported as residual.
+    assert data["status"] == "incomplete_rollback"
     assert data["commit_sha"] is None
     assert "util.py" in data["detail"]
+    assert "util.py" in data["residual_paths"]
     assert git(repo, "rev-parse", "HEAD") == base
     assert (repo / "calc.py").read_text(encoding="utf-8") == ORIG
-    assert (repo / "util.py").read_text(encoding="utf-8") == "VALUE = 1\n"
-    assert git(repo, "status", "--porcelain", "--untracked-files=all") == ""
+    assert (repo / "util.py").read_text(encoding="utf-8") == "VALUE = 999\n"
+    assert git(repo, "diff", "--cached", "--name-only") == ""
 
 
 def test_hook_mutating_allowed_file_content_is_rejected_and_rolled_back(repo, tmp_path, capsys):
