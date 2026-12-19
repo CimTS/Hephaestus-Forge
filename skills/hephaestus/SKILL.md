@@ -39,6 +39,30 @@ Useful flags: `--no-commit` (leave edits uncommitted), `--patch-out FILE` (write
 `--no-think` (native Ollama only), `--allow-lan` (allow private LAN IP addresses; public hosts stay
 refused), `--timeout SEC` (default 300).
 
+More `edit` flags:
+
+- `--goal-file FILE`: read the goal from FILE, or from stdin with `-`. Use exactly one of `--goal` or
+  `--goal-file`. The text must be valid UTF-8, non-empty, without NUL bytes, and at most 256 KiB.
+- `--context PATH [PATH ...]`: preload existing repository files as read-only reference. They are
+  never added to `--allow`; an edit to a context-only file is rejected (exit 1). Bad context paths
+  (missing, directory, symlink, outside the repo) exit 2.
+- `--reasoning-effort {low,medium,high,xhigh}`: for OpenAI-compatible reasoning models. Sends
+  `reasoning_effort` and `chat_template_kwargs.reasoning_effort`, and defaults `max_tokens` to 4096
+  unless `--max-tokens` is given. Not sent to native Ollama.
+- `--max-tokens N`: OpenAI `max_tokens` / Ollama `options.num_predict` (positive integer).
+- `--num-ctx N`: Ollama `options.num_ctx` only (positive integer).
+- `--temperature FLOAT`: sampling temperature (default 0.0, must be non-negative).
+
+## Edit behavior to know
+
+- `content` may create a new file or fill an existing empty 0-byte file; it cannot overwrite an
+  existing non-empty file.
+- A multi-line `old` written with LF line endings also matches a CRLF file when the CRLF form occurs
+  exactly once; the replacement is written with CRLF.
+- Copy `old` from raw file text, without the `N: ` line-number prefixes. If `old` matches 0 times,
+  `detail` may add a hint that the prefixes were included or that indentation/whitespace differs near
+  specific lines.
+
 ## Exit codes
 
 | Exit | Meaning | What you do |
@@ -49,7 +73,14 @@ refused), `--timeout SEC` (default 300).
 | 3 | Model unreachable, timed out, HTTP error, or invalid response | Check the model server and URL; retry or report. |
 
 With `--json`, stdout holds a receipt with `status`, `edits_applied`, `files_changed`, `commit_sha`,
-`patch_out`, `detail` and `metrics`.
+`patch_out`, `detail` and `metrics`. For `edit`, `metrics` includes `finish_reason` and
+`reasoning_effort`. On `model_error` and `rejected` outcomes the receipt keeps the model-call
+telemetry collected so far; an HTTP 4xx/5xx error puts a sanitized snippet of the error body
+(at most 240 characters, secrets and URLs redacted) into `detail`.
+
+If exit 3 comes with a `detail` saying the model exhausted its token budget or the output was
+truncated (`finish_reason='length'` or `done_reason='length'`), the model spent its output budget
+before returning usable JSON. Retry with a larger `--max-tokens` or a lower `--reasoning-effort`.
 
 ## Hooks and rollback
 

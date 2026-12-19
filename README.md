@@ -47,7 +47,12 @@ hephaestus apply --edits edits.json --allow calc.py --patch-out /tmp/change.patc
 
 The model sees the goal, the list of allowed files, and the current contents of the existing allowed
 files with `N: ` line-number prefixes (up to 24 KiB per file and 48 KiB in total; larger files are
-listed as omitted). Allowed files that do not exist yet are listed as creatable.
+listed as omitted). Allowed files that do not exist yet are listed as creatable. Existing empty
+0-byte files are shown as `(empty 0-byte file)`. Files passed with `--context` are added in a separate
+read-only reference section (see [`--context`](#read-only-context-files---context)).
+
+The goal can be given inline with `--goal TEXT` or read from a file (or stdin) with
+`--goal-file FILE`; exactly one of the two is required.
 
 ### Edit format
 
@@ -61,8 +66,12 @@ listed as omitted). Allowed files that do not exist yet are listed as creatable.
 - `old`/`new` replaces an exact snippet in an existing file; `old` must occur exactly once at the
   point the edit is applied. Several edits to the same file are applied in order, each against the
   result of the previous one.
-- `content` creates a file that does not exist yet. It cannot overwrite an existing file and cannot
-  be combined with `old`/`new`.
+- `content` creates a file that does not exist yet, or fills an existing empty 0-byte file (its
+  original permissions are kept). It cannot overwrite an existing non-empty file and cannot be
+  combined with `old`/`new`.
+- `old` must be copied from the raw file text, without the `N: ` line-number prefixes shown in the
+  prompt. Matching is exact, but a multi-line `old` written with LF line endings also matches a
+  CRLF file (see [Line endings and mismatch hints](#line-endings-and-mismatch-hints)).
 - At most 32 edits per call. Model output wrapped in a Markdown code fence or surrounded by prose is
   accepted if it contains one JSON object.
 
@@ -73,17 +82,76 @@ listed as omitted). Allowed files that do not exist yet are listed as creatable.
 | Option | Meaning |
 |---|---|
 | `--repo PATH` | Path inside the git repository to edit (default: `.`). Edits are resolved against the repository top level. |
-| `--goal TEXT` | Required. Plain-English description of the change. |
+| `--goal TEXT` | Plain-English description of the change. Give exactly one of `--goal` or `--goal-file`. |
+| `--goal-file FILE` | Read the change description from FILE, or from stdin with `-`. Mutually exclusive with `--goal`. The text must be valid UTF-8, non-empty, contain no NUL bytes, and be at most 256 KiB; otherwise the command exits 2. The whole text is sent to the model; the commit message uses its first 60 characters with whitespace collapsed. |
+| `--context PATH [PATH ...]` | Repository-relative read-only reference files to preload into the prompt. They are never editable (see below). |
 | `--allow PATH [PATH ...]` | Required. Repository-relative files the edits may touch. |
 | `--model-url URL` | Required. `http://` base URL with an explicit port. A URL ending in `/v1` or `/v1/chat/completions` uses the OpenAI-compatible API; anything else uses native Ollama `/api/chat`. |
 | `--model NAME` | Required. Model name sent to the endpoint. |
 | `--no-think` | Send `"think": false` to native Ollama. Has no effect on OpenAI-compatible endpoints. |
+| `--reasoning-effort {low,medium,high,xhigh}` | Reasoning effort level for OpenAI-compatible reasoning models. Default: not sent. |
+| `--max-tokens N` | Maximum completion tokens (OpenAI `max_tokens` / Ollama `options.num_predict`). Must be a positive integer. Default: not sent, except on OpenAI-compatible endpoints when `--reasoning-effort` is set (see below). |
+| `--num-ctx N` | Context window size for native Ollama endpoints (`options.num_ctx`). Must be a positive integer. Default: not sent. Not sent to OpenAI-compatible endpoints. |
+| `--temperature FLOAT` | Sampling temperature (default: `0.0`). Must be a non-negative finite number. |
 | `--allow-lan` | Also allow private LAN / link-local / unique-local IP addresses (see below). |
 | `--timeout SEC` | Model request timeout in seconds (default: 300). |
 | `--dry-run` | Validate and preview only; write nothing to the repository and do not commit. |
 | `--no-commit` | Apply the edits but leave them uncommitted in the working tree. |
 | `--patch-out FILE` | Also write the edits as a Git-compatible unified diff (without `index` lines) to FILE. Must be outside the target repository, not inside `.git`, and not a symlink. Works with `--dry-run` (writes only FILE; repository stays untouched). |
 | `--json` | Print a JSON receipt on stdout. |
+
+### Read-only context files (`--context`)
+
+`--context` preloads extra repository files so the model can see related code (for example a caller,
+an interface, or a test helper) without being allowed to change them.
+
+- Context paths follow the same path rules as `--allow`: they must be repository-relative, must not
+  contain `..` or a `.git` component, and must not be symlinks. Each one must be an existing regular
+  file; a missing file, directory, symlink, or path escaping the repository exits 2.
+- Context files that are not also in `--allow` are shown under a separate
+  `## Reference files (read-only — do NOT edit)` section, with the same `N: ` line-number prefixes and
+  the same preload limits (24 KiB per file, 48 KiB in total, counted separately from the allowed
+  files). A path given in both `--allow` and `--context` is treated as an allowed file.
+- Context files are **never added to `--allow`**. If the model returns an edit for a context-only
+  file, the edit set is rejected as `path not in --allow list` (exit 1).
+- Context files are part of the concurrent-change snapshot, so a context file modified during the
+  run makes the plan stale (exit 2).
+
+### Reasoning and generation options
+
+| Option | OpenAI-compatible endpoint | Native Ollama endpoint |
+|---|---|---|
+| `--reasoning-effort LEVEL` | Sends `"reasoning_effort": LEVEL` and `"chat_template_kwargs": {"reasoning_effort": LEVEL}`. If `--max-tokens` is not given, also sends `"max_tokens": 4096`. | Not sent in the request (only recorded in `metrics`). |
+| `--max-tokens N` | Sends `"max_tokens": N`. | Sends `"options": {"num_predict": N}`. |
+| `--num-ctx N` | Not sent. | Sends `"options": {"num_ctx": N}`. |
+| `--temperature FLOAT` | Sends `"temperature"` (default `0`). | Sends `options.temperature` (default `0`). |
+| `--no-think` | No effect. | Sends `"think": false`. |
+
+Reasoning models can spend their whole output budget on reasoning and return nothing usable. When
+that happens, Hephaestus reports it explicitly instead of a generic parse error:
+
+- The response has an empty `content` and `finish_reason` (OpenAI-compatible) or `done_reason`
+  (native Ollama) equal to `"length"`: exit 3, `detail` is
+  `model exhausted token budget (finish_reason='length', completion_tokens=N) before producing JSON output; increase --max-tokens or lower --reasoning-effort`
+  (Ollama: `done_reason='length', eval_count=N`).
+- The response has non-empty content that does not parse as a JSON object, and the finish reason is
+  `"length"`: exit 3, `detail` is
+  `model output was truncated (finish_reason='length', tokens_output=N) and did not form a valid JSON object; increase --max-tokens or lower --reasoning-effort`.
+
+### Line endings and mismatch hints
+
+- **CRLF files.** If `old` does not match and the file contains CRLF line endings, a multi-line
+  `old` that uses LF (`\n`) and no `\r` is retried with its line endings converted to CRLF. If that
+  converted snippet occurs exactly once, the edit is applied and `new` is written with CRLF line
+  endings (unless `new` already contains `\r`). If it occurs more than once, the edit is rejected.
+  A single-line `old` that matches exactly once in a file that uses only CRLF line endings also gets
+  its `new` converted to CRLF when `new` contains LF and no `\r`. Untouched lines keep their original
+  bytes.
+- **Mismatch hints.** When `old` matches 0 times, the rejection message may add a hint:
+  - `; hint: 'old' appears to include 'N: ' line-number prefixes from the prompt — omit them and copy raw file text`
+  - `; hint: whitespace/indentation differs near line N (copy exact indentation and spacing)`
+    (or `near lines N, M, ...`, listing up to three candidate lines), when the snippet matches the
+    file apart from leading/trailing or internal whitespace.
 
 ### `hephaestus apply`
 
@@ -159,6 +227,18 @@ With `--json`, stdout is one JSON object:
   "metrics": {"http_status": 200, "api": "ollama", "tokens_input": 812, "tokens_output": 64, "elapsed_ms": 5210}
 }
 ```
+
+For `edit`, `metrics` also includes `finish_reason` (the OpenAI `finish_reason` or the Ollama
+`done_reason`, or `null`) and `reasoning_effort` (the value of `--reasoning-effort`, or `null`).
+
+On `model_error` and `rejected` outcomes, the receipt keeps the model-call telemetry collected so far
+(`http_status`, `api`, token counts, `finish_reason`, `reasoning_effort`) instead of an empty
+`metrics` object. When the endpoint answers with an HTTP 4xx/5xx error, `detail` is
+`model HTTP error <code>: <snippet>`, where the snippet is taken from the error body (the `error.message`,
+`error`, `detail` or `message` field of a JSON body, otherwise the raw text). The snippet is limited to
+240 characters, has control characters and whitespace collapsed, and has URLs, authorization and
+cookie headers, bearer/basic credentials, common API token formats, and `password`/`secret`/`token`
+values replaced with `[redacted]` markers. Without `--json`, the same `detail` is printed to stderr.
 
 `status` is `applied`, `dry_run`, `rejected`, `model_error`, `error` or `partial_error` (only if a
 commit already succeeded and final `--patch-out` export failed, in which case `commit_sha` and
