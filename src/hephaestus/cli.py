@@ -29,7 +29,12 @@ from hephaestus.edits import (
     stage_edits,
     write_staged,
 )
-from hephaestus.prompt import SYSTEM_PROMPT, build_user_prompt, preload_files
+from hephaestus.prompt import (
+    SYSTEM_PROMPT,
+    build_user_prompt,
+    derive_preload_budget,
+    preload_edit_files,
+)
 
 EXIT_OK = 0
 EXIT_REJECTED = 1
@@ -106,7 +111,14 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         metavar="N",
-        help="context window size for Ollama endpoints (options.num_ctx)",
+        help="context window size in tokens (sent as options.num_ctx to Ollama; also sizes preload and reasoning budgets)",
+    )
+    edit.add_argument(
+        "--max-preload-bytes",
+        type=int,
+        default=None,
+        metavar="N",
+        help="maximum total bytes of preloaded target and context files (overrides default and --num-ctx derived budget)",
     )
     edit.add_argument(
         "--temperature",
@@ -285,14 +297,26 @@ def run(args: argparse.Namespace, *, _metrics: dict | None = None) -> tuple[dict
             raise UsageError("--max-tokens must be positive")
         if args.num_ctx is not None and args.num_ctx <= 0:
             raise UsageError("--num-ctx must be positive")
+        max_preload_bytes = getattr(args, "max_preload_bytes", None)
+        if max_preload_bytes is not None and max_preload_bytes <= 0:
+            raise UsageError("--max-preload-bytes must be positive")
         if not (math.isfinite(args.temperature) and args.temperature >= 0):
             raise UsageError("--temperature must be a non-negative finite number")
         goal = _resolve_goal(args)
         validate_model_url(args.model_url, allow_lan=args.allow_lan)
-        preloaded, missing = preload_files(root, allowed)
-        context_preloaded = ""
-        if context_only:
-            context_preloaded, _ = preload_files(root, context_only)
+        max_file_bytes, max_total_bytes = derive_preload_budget(
+            args.num_ctx,
+            goal_bytes=len(goal.encode("utf-8")),
+            max_tokens=args.max_tokens,
+            max_preload_bytes=max_preload_bytes,
+        )
+        preloaded, missing, context_preloaded = preload_edit_files(
+            root,
+            allowed,
+            context_only,
+            max_file_bytes=max_file_bytes,
+            max_total_bytes=max_total_bytes,
+        )
         user = build_user_prompt(
             goal,
             allowed,

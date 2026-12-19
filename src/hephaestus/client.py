@@ -16,6 +16,8 @@ MAX_RESPONSE_BYTES = 2 << 20
 MAX_ERROR_BODY_BYTES = 4096
 MAX_ERROR_SNIPPET_CHARS = 240
 DEFAULT_REASONING_MAX_TOKENS = 4096
+_CHARS_PER_TOKEN = 3
+_CHAT_TEMPLATE_OVERHEAD_TOKENS = 64
 REASONING_EFFORTS = ("low", "medium", "high", "xhigh")
 MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}")
 
@@ -239,6 +241,30 @@ def parse_chat_response(raw: bytes, *, is_openai: bool) -> tuple[str, int, int, 
     return content, tok_in, tok_out, finish_reason
 
 
+def derive_reasoning_max_tokens(
+    prompt_chars: int,
+    *,
+    num_ctx: int | None = None,
+    max_tokens: int | None = None,
+) -> int:
+    """Derive max_tokens for OpenAI-compatible reasoning calls from context headroom."""
+    if isinstance(prompt_chars, bool) or not isinstance(prompt_chars, int) or prompt_chars < 0:
+        raise ValueError("prompt_chars must be a non-negative integer")
+    if num_ctx is not None and (isinstance(num_ctx, bool) or not isinstance(num_ctx, int) or num_ctx <= 0):
+        raise ValueError("num_ctx must be a positive integer")
+    if max_tokens is not None and (isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0):
+        raise ValueError("max_tokens must be a positive integer")
+
+    if max_tokens is not None:
+        return max_tokens
+    if num_ctx is None:
+        return DEFAULT_REASONING_MAX_TOKENS
+
+    est_prompt_tokens = (prompt_chars + _CHARS_PER_TOKEN - 1) // _CHARS_PER_TOKEN
+    safety_margin = min(_CHAT_TEMPLATE_OVERHEAD_TOKENS, num_ctx // 4) + (est_prompt_tokens // 10)
+    return max(1, num_ctx - est_prompt_tokens - safety_margin)
+
+
 def build_request_body(
     model: str,
     system: str,
@@ -279,10 +305,13 @@ def build_request_body(
         if reasoning_effort is not None:
             body["reasoning_effort"] = reasoning_effort
             body["chat_template_kwargs"] = {"reasoning_effort": reasoning_effort}
-        effective_max_tokens = (
-            max_tokens if max_tokens is not None
-            else (DEFAULT_REASONING_MAX_TOKENS if reasoning_effort is not None else None)
-        )
+            effective_max_tokens: int | None = derive_reasoning_max_tokens(
+                len(system) + len(user),
+                num_ctx=num_ctx,
+                max_tokens=max_tokens,
+            )
+        else:
+            effective_max_tokens = max_tokens
         if effective_max_tokens is not None:
             body["max_tokens"] = effective_max_tokens
         return body
