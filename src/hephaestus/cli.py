@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import tempfile
@@ -10,11 +11,19 @@ import time
 from pathlib import Path
 
 from hephaestus import __version__, gitutil
-from hephaestus.client import DEFAULT_TIMEOUT_S, ModelError, UnsafeURL, call_model, validate_model_url
+from hephaestus.client import (
+    DEFAULT_TIMEOUT_S,
+    REASONING_EFFORTS,
+    ModelError,
+    UnsafeURL,
+    call_model,
+    validate_model_url,
+)
 from hephaestus.edits import (
     EditError,
     extract_json_object,
     normalize_allowlist,
+    normalize_context_paths,
     render_patch,
     restore_originals,
     stage_edits,
@@ -26,6 +35,7 @@ EXIT_OK = 0
 EXIT_REJECTED = 1
 EXIT_USAGE = 2
 EXIT_MODEL = 3
+MAX_GOAL_BYTES = 256 * 1024
 
 
 class UsageError(ValueError):
@@ -59,12 +69,52 @@ def build_parser() -> argparse.ArgumentParser:
 
     edit = sub.add_parser("edit", help="ask a local model for edits and apply them")
     _add_common(edit)
-    edit.add_argument("--goal", required=True, help="plain-English description of the change")
+    goal_group = edit.add_mutually_exclusive_group(required=True)
+    goal_group.add_argument("--goal", help="plain-English description of the change")
+    goal_group.add_argument(
+        "--goal-file",
+        metavar="FILE",
+        help="read the change description from FILE, or '-' for stdin (mutually exclusive with --goal)",
+    )
+    edit.add_argument(
+        "--context",
+        nargs="+",
+        default=None,
+        metavar="PATH",
+        help="repository-relative read-only reference files to preload into the prompt (never editable)",
+    )
     edit.add_argument("--model-url", required=True,
                       help="model base URL, e.g. http://127.0.0.1:11434 (Ollama) or http://127.0.0.1:8080/v1 (OpenAI-compatible)")
     edit.add_argument("--model", required=True, help="model name to send to the endpoint")
     edit.add_argument("--no-think", action="store_true",
                       help='send "think": false to native Ollama /api/chat (no effect on OpenAI-compatible endpoints)')
+    edit.add_argument(
+        "--reasoning-effort",
+        choices=REASONING_EFFORTS,
+        default=None,
+        help="reasoning effort level for OpenAI-compatible reasoning models (low, medium, high, xhigh)",
+    )
+    edit.add_argument(
+        "--max-tokens",
+        type=int,
+        default=None,
+        metavar="N",
+        help="maximum completion tokens (OpenAI max_tokens / Ollama options.num_predict)",
+    )
+    edit.add_argument(
+        "--num-ctx",
+        type=int,
+        default=None,
+        metavar="N",
+        help="context window size for Ollama endpoints (options.num_ctx)",
+    )
+    edit.add_argument(
+        "--temperature",
+        type=float,
+        default=0.0,
+        metavar="FLOAT",
+        help="sampling temperature (default: 0.0)",
+    )
     edit.add_argument("--allow-lan", action="store_true",
                       help="also allow private LAN, link-local and unique-local IP addresses (public hosts stay refused)")
     edit.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, metavar="SEC",
@@ -112,6 +162,44 @@ def _load_edits_file(path: str) -> dict:
     if not isinstance(payload, dict):
         raise UsageError("--edits file must contain a JSON object")
     return payload
+
+
+def _resolve_goal(args: argparse.Namespace) -> str:
+    goal_file = getattr(args, "goal_file", None)
+    if goal_file is not None:
+        if goal_file == "-":
+            try:
+                text = sys.stdin.read(MAX_GOAL_BYTES + 1)
+            except (OSError, UnicodeDecodeError) as exc:
+                raise UsageError(f"cannot read --goal-file from stdin: {type(exc).__name__}") from exc
+            if len(text.encode("utf-8", errors="replace")) > MAX_GOAL_BYTES:
+                raise UsageError("--goal-file exceeds size limit")
+            if "\x00" in text:
+                raise UsageError("--goal-file contains NUL bytes")
+        else:
+            path = Path(goal_file).expanduser()
+            if path.is_dir():
+                raise UsageError("--goal-file points at a directory")
+            try:
+                with path.open("rb") as handle:
+                    raw = handle.read(MAX_GOAL_BYTES + 1)
+            except OSError as exc:
+                raise UsageError(f"cannot read --goal-file: {type(exc).__name__}") from exc
+            if len(raw) > MAX_GOAL_BYTES:
+                raise UsageError("--goal-file exceeds size limit")
+            if b"\x00" in raw:
+                raise UsageError("--goal-file contains NUL bytes")
+            try:
+                text = raw.decode("utf-8", errors="strict")
+            except UnicodeDecodeError as exc:
+                raise UsageError("--goal-file is not valid UTF-8") from exc
+        if not text.strip():
+            raise UsageError("--goal-file must not be empty")
+        return text
+    goal = args.goal
+    if not isinstance(goal, str) or not goal.strip():
+        raise UsageError("--goal must not be empty")
+    return goal
 
 
 def _validate_patch_out(root: Path, raw_path: str) -> tuple[Path, str]:
@@ -164,7 +252,7 @@ def _stage_patch_file(dest: Path, patch: str) -> Path:
     return tmp
 
 
-def run(args: argparse.Namespace) -> tuple[dict, int]:
+def run(args: argparse.Namespace, *, _metrics: dict | None = None) -> tuple[dict, int]:
     started = time.monotonic()
     command = args.command
     root = gitutil.repo_root(Path(args.repo))
@@ -173,29 +261,73 @@ def run(args: argparse.Namespace) -> tuple[dict, int]:
     except EditError as exc:
         raise UsageError(str(exc)) from exc
 
+    context_only: tuple[str, ...] = ()
+    if command == "edit" and getattr(args, "context", None):
+        try:
+            context_paths = normalize_context_paths(root, args.context)
+        except EditError as exc:
+            raise UsageError(str(exc)) from exc
+        allowed_set = set(allowed)
+        context_only = tuple(p for p in context_paths if p not in allowed_set)
+
     patch_dest: Path | None = None
     patch_display: str | None = None
     if args.patch_out:
         patch_dest, patch_display = _validate_patch_out(root, args.patch_out)
 
-    snapshot = gitutil.snapshot_worktree(root, allowed)
+    snapshot = gitutil.snapshot_worktree(root, (*allowed, *context_only))
 
-    metrics: dict = {}
+    metrics = _metrics if _metrics is not None else {}
     if command == "edit":
-        if not (args.timeout > 0):
+        if not (math.isfinite(args.timeout) and args.timeout > 0):
             raise UsageError("--timeout must be positive")
-        if not args.goal.strip():
-            raise UsageError("--goal must not be empty")
+        if args.max_tokens is not None and args.max_tokens <= 0:
+            raise UsageError("--max-tokens must be positive")
+        if args.num_ctx is not None and args.num_ctx <= 0:
+            raise UsageError("--num-ctx must be positive")
+        if not (math.isfinite(args.temperature) and args.temperature >= 0):
+            raise UsageError("--temperature must be a non-negative finite number")
+        goal = _resolve_goal(args)
         validate_model_url(args.model_url, allow_lan=args.allow_lan)
         preloaded, missing = preload_files(root, allowed)
-        user = build_user_prompt(args.goal, allowed, preloaded=preloaded, missing=missing)
-        content, metrics = call_model(args.model_url, args.model, SYSTEM_PROMPT, user, timeout_s=args.timeout,
-                                      no_think=args.no_think, allow_lan=args.allow_lan)
+        context_preloaded = ""
+        if context_only:
+            context_preloaded, _ = preload_files(root, context_only)
+        user = build_user_prompt(
+            goal,
+            allowed,
+            preloaded=preloaded,
+            missing=missing,
+            context_preloaded=context_preloaded,
+        )
+        content, call_metrics = call_model(
+            args.model_url,
+            args.model,
+            SYSTEM_PROMPT,
+            user,
+            timeout_s=args.timeout,
+            no_think=args.no_think,
+            allow_lan=args.allow_lan,
+            reasoning_effort=args.reasoning_effort,
+            max_tokens=args.max_tokens,
+            num_ctx=args.num_ctx,
+            temperature=args.temperature,
+        )
+        metrics.update(call_metrics)
         gitutil.verify_snapshot(root, snapshot)
         payload = extract_json_object(content)
         if payload is None:
-            raise ModelError("model did not return a valid JSON object", metrics.get("http_status", 0))
+            if metrics.get("finish_reason") == "length":
+                detail = (
+                    f"model output was truncated (finish_reason='length', "
+                    f"tokens_output={metrics.get('tokens_output', 0)}) and did not form a valid JSON object; "
+                    "increase --max-tokens or lower --reasoning-effort"
+                )
+            else:
+                detail = "model did not return a valid JSON object"
+            raise ModelError(detail, metrics.get("http_status", 0), metrics=metrics)
     else:
+        goal = args.goal
         payload = _load_edits_file(args.edits)
 
     staged = stage_edits(root, payload, allowed)
@@ -238,7 +370,7 @@ def run(args: argparse.Namespace) -> tuple[dict, int]:
         expected_bytes = {t.relative_to(root).as_posix(): staged.staged_bytes[t] for t in staged.changed}
         try:
             commit_sha = gitutil.commit_files(
-                root, files, gitutil.commit_message(args.goal),
+                root, files, gitutil.commit_message(goal),
                 base_head=snapshot.head, expected_bytes=expected_bytes,
             )
         except gitutil.IncompleteRollback as exc:
@@ -319,23 +451,32 @@ def main(argv: list[str] | None = None) -> int:
     except SystemExit as exc:
         return int(exc.code or 0) if exc.code != EXIT_USAGE else EXIT_USAGE
     as_json = bool(getattr(args, "json", False))
+    metrics: dict = {}
+    started = time.monotonic()
     try:
-        receipt, code = run(args)
+        receipt, code = run(args, _metrics=metrics)
     except UsageError as exc:
         receipt, code = _receipt(args.command, "error", detail=str(exc)), EXIT_USAGE
     except UnsafeURL as exc:
         receipt, code = _receipt(args.command, "error", detail=str(exc)), EXIT_USAGE
     except gitutil.GitError as exc:
-        receipt, code = _receipt(args.command, "error", detail=str(exc)), EXIT_USAGE
+        if metrics:
+            metrics["elapsed_ms"] = int((time.monotonic() - started) * 1000)
+        receipt, code = _receipt(args.command, "error", detail=str(exc), metrics=metrics), EXIT_USAGE
     except ModelError as exc:
-        receipt, code = _receipt(args.command, "model_error", detail=str(exc),
-                                 metrics={"http_status": exc.http_status}), EXIT_MODEL
+        if exc.metrics:
+            metrics.update(exc.metrics)
+        metrics.setdefault("http_status", exc.http_status)
+        metrics["elapsed_ms"] = int((time.monotonic() - started) * 1000)
+        receipt, code = _receipt(args.command, "model_error", detail=str(exc), metrics=metrics), EXIT_MODEL
     except EditError as exc:
-        receipt, code = _receipt(args.command, "rejected", detail=str(exc)), EXIT_REJECTED
+        metrics["elapsed_ms"] = int((time.monotonic() - started) * 1000)
+        receipt, code = _receipt(args.command, "rejected", detail=str(exc), metrics=metrics), EXIT_REJECTED
     except ValueError as exc:
         receipt, code = _receipt(args.command, "error", detail=str(exc)), EXIT_USAGE
     except OSError as exc:
-        receipt, code = _receipt(args.command, "rejected", detail=f"write failed: {exc}"), EXIT_REJECTED
+        metrics["elapsed_ms"] = int((time.monotonic() - started) * 1000)
+        receipt, code = _receipt(args.command, "rejected", detail=f"write failed: {exc}", metrics=metrics), EXIT_REJECTED
     return _emit(receipt, as_json, code)
 
 

@@ -10,11 +10,12 @@ PRELOAD_MAX_TOTAL_BYTES = 48 * 1024
 SYSTEM_PROMPT = (
     "You are a precise code-editing worker. Respond with a single JSON object and nothing else.\n"
     "Schema:\n"
-    '{"edits": [{"path": "relative/path.py", "old": "exact existing snippet", "new": "replacement snippet"}]}\n'
+    '{"edits": [{"path": "path/to/file", "old": "exact existing snippet", "new": "replacement snippet"}]}\n'
     "Rules:\n"
     "- Every 'old' string must match the target file EXACTLY ONCE (verbatim, including indentation and whitespace).\n"
-    "- To create a new file that does not exist yet, omit 'old' and 'new' and provide 'content' instead:\n"
-    '  {"path": "relative/new_file.py", "content": "full file contents"}\n'
+    "- To create a new file that does not exist yet (or populate an existing empty 0-byte file), omit 'old' and 'new' "
+    "and provide 'content' instead:\n"
+    '  {"path": "path/to/new_file", "content": "full file contents"}\n'
     "- Only touch files listed in the Allowed files section.\n"
     "- Make the smallest, cleanest change that satisfies the Goal.\n"
     "- Return at most 32 edits.\n"
@@ -79,24 +80,39 @@ def preload_files(root: Path, allowed_files: Sequence[str], *,
         except UnicodeDecodeError:
             continue
         total += len(raw)
+        if not raw:
+            sections.append(f"### File: {norm}\n(empty 0-byte file)")
+            continue
         numbered = "\n".join(f"{idx}: {line}" for idx, line in enumerate(text.splitlines(), start=1))
         sections.append(f"### File: {norm}\n{numbered}")
     return "\n\n".join(sections), missing
 
 
-def build_user_prompt(goal: str, allowed_files: Sequence[str], *, preloaded: str = "",
-                      missing: Sequence[str] = ()) -> str:
+def build_user_prompt(
+    goal: str,
+    allowed_files: Sequence[str],
+    *,
+    preloaded: str = "",
+    missing: Sequence[str] = (),
+    context_preloaded: str = "",
+) -> str:
     allowed = [Path(*Path(normalize_rel(f)).parts).as_posix() for f in allowed_files if normalize_rel(f)]
     lines = ["## Goal", goal.strip(), "", "## Allowed files",
              "Only change these exact files: " + ", ".join(f"'{f}'" for f in allowed)]
     if missing:
-        lines.append("These allowed files do not exist yet and may be created with a 'content' edit: "
-                     + ", ".join(f"'{f}'" for f in missing))
+        lines.append("These allowed files do not exist yet and must be created with a 'content' edit; "
+                     "omit 'old'/'new': " + ", ".join(f"'{f}'" for f in missing))
     if preloaded:
         lines += ["", "## Target files (already loaded)",
                   ("These allowed files are shown below with a 'N: ' line-number prefix on each line. "
-                  "Copy exact file text without the leading 'N: ' prefix. For existing files, always use "
-                  "'old'/'new' edits (never 'content')."),
+                   "Copy exact file text without the leading 'N: ' prefix. For existing non-empty files, "
+                   "always use 'old'/'new' edits (never 'content'). For existing empty 0-byte files, "
+                   "use a 'content' edit."),
                   "", preloaded]
+    if context_preloaded:
+        lines += ["", "## Reference files (read-only — do NOT edit)",
+                  ("These files are provided for read-only reference only and are NOT in the Allowed files list. "
+                   "Do NOT emit edits for them."),
+                  "", context_preloaded]
     lines += ["", "## Response", 'Reply with the JSON object {"edits": [...]} only.']
     return "\n".join(lines) + "\n"

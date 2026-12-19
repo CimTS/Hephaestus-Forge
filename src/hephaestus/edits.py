@@ -14,6 +14,7 @@ from hephaestus import gitutil
 
 MAX_EDITS = 32
 FENCE_RE = re.compile(r"\x60\x60\x60(?:json)?\s*(\{.*?\})\s*\x60\x60\x60", re.DOTALL)
+_LINE_NUM_PREFIX_RE = re.compile(r"^\d+: ")
 
 
 class EditError(ValueError):
@@ -64,6 +65,44 @@ def normalize_allowlist(root: Path, allowed: Sequence[str]) -> tuple[str, ...]:
         if ".git" in parts:
             raise EditError(f"invalid --allow path inside .git: {raw!r}")
         norm = "/".join(parts)
+        if norm not in out:
+            out.append(norm)
+    return tuple(out)
+
+
+def normalize_context_paths(root: Path, paths: Sequence[str]) -> tuple[str, ...]:
+    """Validate read-only --context entries with repo-root, non-symlink and non-.git guards."""
+    if not paths:
+        return ()
+    root = Path(root).resolve()
+    out: list[str] = []
+    for raw in paths:
+        if not isinstance(raw, str):
+            raise EditError("--context paths must be strings")
+        clean = raw.strip().replace("\\", "/")
+        p = PurePosixPath(clean)
+        if not clean or clean.startswith("/") or Path(clean).is_absolute() or ".." in p.parts:
+            raise EditError(f"invalid --context path: {raw!r} (must be relative to the repository root)")
+        parts = tuple(part for part in p.parts if part != ".")
+        if not parts:
+            raise EditError(f"invalid --context path: {raw!r}")
+        if ".git" in parts:
+            raise EditError(f"invalid --context path inside .git: {raw!r}")
+        norm = "/".join(parts)
+        cur = root
+        for part in parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise EditError(f"refused symlinked --context path: {norm}")
+        target = (root / norm).resolve()
+        if target == root or not target.is_relative_to(root):
+            raise EditError(f"--context path escapes repository: {norm}")
+        if not cur.exists():
+            raise EditError(f"--context file does not exist: {norm}")
+        if cur.is_dir():
+            raise EditError(f"--context path is a directory: {norm}")
+        if not cur.is_file():
+            raise EditError(f"--context path is not a regular file: {norm}")
         if norm not in out:
             out.append(norm)
     return tuple(out)
@@ -154,6 +193,62 @@ class StagedEdits:
         return sorted(t.relative_to(self.root).as_posix() for t in self.changed)
 
 
+def _is_pure_crlf(text: str) -> bool:
+    return "\r\n" in text and "\n" not in text.replace("\r\n", "")
+
+
+def _mismatch_hint(current: str, old: str) -> str:
+    """Return an actionable diagnostic suffix when an 'old' snippet matches 0 times."""
+    cur_norm = current.replace("\r\n", "\n")
+    old_norm = old.replace("\r\n", "\n")
+    old_lines = old_norm.splitlines()
+    cur_lines = cur_norm.splitlines()
+    if not old_lines:
+        return ""
+
+    if any(_LINE_NUM_PREFIX_RE.match(line) for line in old_lines):
+        stripped = "\n".join(_LINE_NUM_PREFIX_RE.sub("", line, count=1) for line in old_lines)
+        non_empty = [line for line in old_lines if line.strip()]
+        if (stripped and stripped != old_norm and stripped in cur_norm) or (
+            non_empty and all(_LINE_NUM_PREFIX_RE.match(line) for line in non_empty)
+        ):
+            return (
+                "; hint: 'old' appears to include 'N: ' line-number prefixes from the prompt — "
+                "omit them and copy raw file text"
+            )
+
+    if any(line.strip() for line in old_lines):
+        window = len(old_lines)
+        if window <= len(cur_lines):
+            old_stripped = [line.strip() for line in old_lines]
+            cur_stripped = [line.strip() for line in cur_lines]
+            matches = [
+                idx + 1
+                for idx in range(len(cur_stripped) - window + 1)
+                if cur_stripped[idx : idx + window] == old_stripped
+            ]
+            if not matches:
+                old_ws = [" ".join(line.split()) for line in old_lines]
+                cur_ws = [" ".join(line.split()) for line in cur_lines]
+                matches = [
+                    idx + 1
+                    for idx in range(len(cur_ws) - window + 1)
+                    if cur_ws[idx : idx + window] == old_ws
+                ]
+            if len(matches) == 1:
+                return (
+                    f"; hint: whitespace/indentation differs near line {matches[0]} "
+                    "(copy exact indentation and spacing)"
+                )
+            if len(matches) > 1:
+                listed = ", ".join(str(ln) for ln in matches[:3])
+                return (
+                    f"; hint: whitespace/indentation differs near lines {listed} "
+                    "(copy exact indentation and spacing)"
+                )
+    return ""
+
+
 def stage_edits(root: Path, payload: object, allowed_files: Sequence[str]) -> StagedEdits:
     """Validate the whole edit set against the current tree without writing anything."""
     if not isinstance(payload, dict):
@@ -183,10 +278,23 @@ def stage_edits(root: Path, payload: object, allowed_files: Sequence[str]) -> St
             if target in staged:
                 raise EditError(f"edit[{idx}] duplicate creation: {item['path']} is already staged")
             if target.exists():
-                raise EditError(f"edit[{idx}] 'content' is for new files only; target already exists: {item['path']}")
-            _validate_text(item["content"], item["path"])
-            staged[target] = item["content"]
-            result.originals[target] = None
+                if target.is_symlink() or not target.is_file():
+                    raise EditError(f"edit[{idx}] target is not a regular file: {item['path']}")
+                st = target.lstat()
+                if st.st_size != 0:
+                    raise EditError(
+                        f"edit[{idx}] 'content' is for new or empty files only; target already exists: "
+                        f"{item['path']} (use 'old'/'new' to edit an existing non-empty file)"
+                    )
+                _validate_text(item["content"], item["path"])
+                staged[target] = item["content"]
+                result.originals[target] = ""
+                result.original_bytes[target] = b""
+                result.original_modes[target] = stat.S_IMODE(st.st_mode)
+            else:
+                _validate_text(item["content"], item["path"])
+                staged[target] = item["content"]
+                result.originals[target] = None
         elif has_old or has_new:
             if not isinstance(item.get("old"), str) or not isinstance(item.get("new"), str):
                 raise EditError(f"edit[{idx}] requires string 'old' and 'new'")
@@ -200,14 +308,40 @@ def stage_edits(root: Path, payload: object, allowed_files: Sequence[str]) -> St
                 result.original_bytes[target] = raw_orig
                 result.original_modes[target] = mode
             else:
-                raise EditError(f"edit[{idx}] target file does not exist: {item['path']}")
+                raise EditError(
+                    f"edit[{idx}] target file does not exist: {item['path']} "
+                    "(use 'content' instead of 'old'/'new' to create a new file)"
+                )
             old = item["old"]
+            new = item["new"]
             if not old:
                 raise EditError(f"edit[{idx}] 'old' snippet is empty")
             count = current.count(old)
-            if count != 1:
-                raise EditError(f"edit[{idx}] 'old' matched {count} times in {item['path']} (need exactly 1)")
-            staged[target] = current.replace(old, item["new"], 1)
+            if count == 1:
+                replacement = new
+                if "\n" not in old and _is_pure_crlf(current) and "\n" in new and "\r" not in new:
+                    replacement = new.replace("\n", "\r\n")
+                staged[target] = current.replace(old, replacement, 1)
+            elif count == 0 and "\r\n" in current and "\r" not in old and "\n" in old:
+                old_crlf = old.replace("\n", "\r\n")
+                crlf_count = current.count(old_crlf)
+                if crlf_count == 1:
+                    new_crlf = new.replace("\n", "\r\n") if "\r" not in new else new
+                    staged[target] = current.replace(old_crlf, new_crlf, 1)
+                elif crlf_count > 1:
+                    raise EditError(
+                        f"edit[{idx}] 'old' matched {crlf_count} times in {item['path']} (need exactly 1)"
+                    )
+                else:
+                    hint = _mismatch_hint(current, old)
+                    raise EditError(
+                        f"edit[{idx}] 'old' matched 0 times in {item['path']} (need exactly 1){hint}"
+                    )
+            else:
+                hint = _mismatch_hint(current, old) if count == 0 else ""
+                raise EditError(
+                    f"edit[{idx}] 'old' matched {count} times in {item['path']} (need exactly 1){hint}"
+                )
         else:
             raise EditError(f"edit[{idx}] needs either ('old', 'new') or 'content'")
     _check_fs_conflicts(root, list(staged))
