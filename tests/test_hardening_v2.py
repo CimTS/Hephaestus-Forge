@@ -12,15 +12,7 @@ from pathlib import Path
 import pytest
 from conftest import git, init_repo
 
-from hephaestus.cli import main
-from hephaestus.client import (
-    DEFAULT_REASONING_MAX_TOKENS,
-    ModelError,
-    build_request_body,
-    call_model,
-)
-from hephaestus.edits import EditError, render_patch, stage_edits, write_staged
-from hephaestus.prompt import SYSTEM_PROMPT, build_user_prompt, preload_files
+from hephaestus import cli, client, edits, prompt
 
 FIX = {"edits": [{"path": "calc.py", "old": "    return a - b", "new": "    return a + b"}]}
 FIXED = "def add(a, b):\n    return a + b\n\n\ndef double(x):\n    return x * 2\n"
@@ -52,7 +44,7 @@ def receipt(capsys) -> dict:
 # ---------------------------------------------------------------- 1. Reasoning, budgets, and telemetry
 
 def test_default_request_bodies_preserved_byte_for_byte():
-    openai_body = build_request_body("m", "sys", "usr", is_openai=True, no_think=False)
+    openai_body = client.build_request_body("m", "sys", "usr", is_openai=True, no_think=False)
     expected_openai = {
         "model": "m",
         "messages": [{"role": "system", "content": "sys"}, {"role": "user", "content": "usr"}],
@@ -63,7 +55,7 @@ def test_default_request_bodies_preserved_byte_for_byte():
     assert json.dumps(openai_body) == json.dumps(expected_openai)
     assert type(openai_body["temperature"]) is int
 
-    ollama_body = build_request_body("m", "sys", "usr", is_openai=False, no_think=False)
+    ollama_body = client.build_request_body("m", "sys", "usr", is_openai=False, no_think=False)
     expected_ollama = {
         "model": "m",
         "messages": [{"role": "system", "content": "sys"}, {"role": "user", "content": "usr"}],
@@ -77,13 +69,14 @@ def test_default_request_bodies_preserved_byte_for_byte():
 
 @pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh"])
 def test_openai_reasoning_effort_sets_kwargs_and_default_headroom(repo, fake_model, capsys, effort):
+    assert hasattr(client, "DEFAULT_REASONING_MAX_TOKENS")
     with fake_model(FIX, openai_shape=True) as srv:
-        rc = main(edit_args(repo, srv.url + "/v1", "--reasoning-effort", effort, "--no-think", "--json"))
+        rc = cli.main(edit_args(repo, srv.url + "/v1", "--reasoning-effort", effort, "--no-think", "--json"))
     assert rc == 0
     _, body = srv.requests[0]
     assert body["reasoning_effort"] == effort
     assert body["chat_template_kwargs"] == {"reasoning_effort": effort}
-    assert body["max_tokens"] == DEFAULT_REASONING_MAX_TOKENS
+    assert body["max_tokens"] == client.DEFAULT_REASONING_MAX_TOKENS
     assert "think" not in body
     assert "num_ctx" not in body
     data = receipt(capsys)
@@ -93,7 +86,7 @@ def test_openai_reasoning_effort_sets_kwargs_and_default_headroom(repo, fake_mod
 
 def test_openai_explicit_max_tokens_and_temperature(repo, fake_model):
     with fake_model(FIX, openai_shape=True) as srv:
-        rc = main(edit_args(
+        rc = cli.main(edit_args(
             repo,
             srv.url + "/v1",
             "--reasoning-effort", "high",
@@ -111,7 +104,7 @@ def test_openai_explicit_max_tokens_and_temperature(repo, fake_model):
 
 def test_ollama_num_ctx_num_predict_and_temperature(repo, fake_model):
     with fake_model(FIX) as srv:
-        rc = main(edit_args(
+        rc = cli.main(edit_args(
             repo,
             srv.url,
             "--num-ctx", "16384",
@@ -137,7 +130,7 @@ def test_ollama_num_ctx_num_predict_and_temperature(repo, fake_model):
     ["--reasoning-effort", "ultra"],
 ])
 def test_invalid_budget_or_reasoning_flags_exit_2(repo, extra):
-    assert main(edit_args(repo, "http://127.0.0.1:9", *extra)) == 2
+    assert cli.main(edit_args(repo, "http://127.0.0.1:9", *extra)) == 2
 
 
 @pytest.mark.parametrize("empty_content", [None, "", "   \n\t  "])
@@ -147,7 +140,7 @@ def test_openai_finish_reason_length_empty_content_diagnosis_and_metrics(repo, f
         "usage": {"prompt_tokens": 300, "completion_tokens": 1024},
     }).encode("utf-8")
     with fake_model(raw_body=raw) as srv:
-        rc = main(edit_args(
+        rc = cli.main(edit_args(
             repo,
             srv.url + "/v1",
             "--reasoning-effort", "high",
@@ -180,7 +173,7 @@ def test_ollama_done_reason_length_empty_content_diagnosis_and_metrics(repo, fak
         "eval_count": 512,
     }).encode("utf-8")
     with fake_model(raw_body=raw) as srv:
-        rc = main(edit_args(repo, srv.url, "--max-tokens", "512", "--json"))
+        rc = cli.main(edit_args(repo, srv.url, "--max-tokens", "512", "--json"))
     assert rc == 3
     data = receipt(capsys)
     assert data["status"] == "model_error"
@@ -203,7 +196,7 @@ def test_truncated_partial_json_on_length_finish_reason(repo, fake_model, capsys
         "usage": {"prompt_tokens": 100, "completion_tokens": 256},
     }).encode("utf-8")
     with fake_model(raw_body=raw) as srv:
-        rc = main(edit_args(repo, srv.url + "/v1", "--json"))
+        rc = cli.main(edit_args(repo, srv.url + "/v1", "--json"))
     assert rc == 3
     data = receipt(capsys)
     assert data["status"] == "model_error"
@@ -226,8 +219,8 @@ def test_http_error_body_snippet_sanitized_and_bounded(fake_model):
             )
         }
     }).encode("utf-8")
-    with fake_model(raw_body=secret_body, status=400) as srv, pytest.raises(ModelError) as info:
-        call_model(srv.url + "/v1", "m", "sys", "usr")
+    with fake_model(raw_body=secret_body, status=400) as srv, pytest.raises(client.ModelError) as info:
+        client.call_model(srv.url + "/v1", "m", "sys", "usr")
     msg = str(info.value)
     assert info.value.http_status == 400
     assert "HTTP error 400" in msg
@@ -246,7 +239,7 @@ def test_metrics_preserved_on_rejected_and_model_error_outcomes(repo, fake_model
         "usage": {"prompt_tokens": 150, "completion_tokens": 35},
     }).encode("utf-8")
     with fake_model(raw_body=raw_ok_envelope) as srv:
-        rc = main(edit_args(repo, srv.url + "/v1", "--reasoning-effort", "medium", "--json"))
+        rc = cli.main(edit_args(repo, srv.url + "/v1", "--reasoning-effort", "medium", "--json"))
     assert rc == 1
     data = receipt(capsys)
     assert data["status"] == "rejected"
@@ -260,7 +253,7 @@ def test_metrics_preserved_on_rejected_and_model_error_outcomes(repo, fake_model
 
     err_raw = json.dumps({"error": "model overloaded"}).encode("utf-8")
     with fake_model(raw_body=err_raw, status=503) as srv:
-        rc2 = main(edit_args(repo, srv.url + "/v1", "--reasoning-effort", "low", "--json"))
+        rc2 = cli.main(edit_args(repo, srv.url + "/v1", "--reasoning-effort", "low", "--json"))
     assert rc2 == 3
     data2 = receipt(capsys)
     assert data2["status"] == "model_error"
@@ -285,9 +278,9 @@ def test_crlf_multiline_lf_edit_matches_and_preserves_crlf(tmp_path):
         "old": "def greet():\n    msg = 'old'\n    return msg",
         "new": "def greet():\n    msg = 'new'\n    return msg",
     }]}
-    staged = stage_edits(repo, payload, ("win.py",))
-    patch = render_patch(staged)
-    write_staged(staged)
+    staged = edits.stage_edits(repo, payload, ("win.py",))
+    patch = edits.render_patch(staged)
+    edits.write_staged(staged)
     raw = target.read_bytes()
     assert raw == b"def greet():\r\n    msg = 'new'\r\n    return msg\r\n"
     assert b"\n" not in raw.replace(b"\r\n", b"")
@@ -302,8 +295,8 @@ def test_crlf_multiline_duplicate_still_rejected_strict_exact_once(tmp_path):
     root = tmp_path / "wt"
     root.mkdir()
     (root / "dup.txt").write_bytes(b"a\r\nb\r\n--\r\na\r\nb\r\n")
-    with pytest.raises(EditError, match="matched 2 times"):
-        stage_edits(root, {"edits": [{"path": "dup.txt", "old": "a\nb", "new": "x\ny"}]}, ("dup.txt",))
+    with pytest.raises(edits.EditError, match="matched 2 times"):
+        edits.stage_edits(root, {"edits": [{"path": "dup.txt", "old": "a\nb", "new": "x\ny"}]}, ("dup.txt",))
 
 
 def test_crlf_single_line_old_with_multiline_lf_new_preserves_pure_crlf(tmp_path):
@@ -311,12 +304,12 @@ def test_crlf_single_line_old_with_multiline_lf_new_preserves_pure_crlf(tmp_path
     root.mkdir()
     target = root / "win.txt"
     target.write_bytes(b"first\r\nmiddle\r\nlast\r\n")
-    staged = stage_edits(
+    staged = edits.stage_edits(
         root,
         {"edits": [{"path": "win.txt", "old": "middle", "new": "mid1\nmid2"}]},
         ("win.txt",),
     )
-    write_staged(staged)
+    edits.write_staged(staged)
     raw = target.read_bytes()
     assert raw == b"first\r\nmid1\r\nmid2\r\nlast\r\n"
     assert b"\n" not in raw.replace(b"\r\n", b"")
@@ -326,8 +319,8 @@ def test_mismatch_diagnostic_detects_copied_line_number_prefixes(tmp_path):
     root = tmp_path / "wt"
     root.mkdir()
     (root / "calc.py").write_text(ORIG, encoding="utf-8")
-    with pytest.raises(EditError) as info:
-        stage_edits(
+    with pytest.raises(edits.EditError) as info:
+        edits.stage_edits(
             root,
             {"edits": [{
                 "path": "calc.py",
@@ -345,8 +338,8 @@ def test_mismatch_diagnostic_detects_indentation_near_match_with_line_number(tmp
     root = tmp_path / "wt"
     root.mkdir()
     (root / "calc.py").write_text(ORIG, encoding="utf-8")
-    with pytest.raises(EditError) as info:
-        stage_edits(
+    with pytest.raises(edits.EditError) as info:
+        edits.stage_edits(
             root,
             {"edits": [{"path": "calc.py", "old": "\treturn a - b", "new": "    return a + b"}]},
             ("calc.py",),
@@ -356,8 +349,8 @@ def test_mismatch_diagnostic_detects_indentation_near_match_with_line_number(tmp
     assert "line 2" in msg
     assert "indentation" in msg
 
-    with pytest.raises(EditError) as info2:
-        stage_edits(
+    with pytest.raises(edits.EditError) as info2:
+        edits.stage_edits(
             root,
             {"edits": [{
                 "path": "calc.py",
@@ -373,10 +366,10 @@ def test_mismatch_diagnostic_detects_indentation_near_match_with_line_number(tmp
 
 
 def test_system_prompt_uses_language_neutral_placeholders():
-    assert "path/to/file" in SYSTEM_PROMPT
-    assert "path/to/new_file" in SYSTEM_PROMPT
-    assert "relative/path.py" not in SYSTEM_PROMPT
-    assert "relative/new_file.py" not in SYSTEM_PROMPT
+    assert "path/to/file" in prompt.SYSTEM_PROMPT
+    assert "path/to/new_file" in prompt.SYSTEM_PROMPT
+    assert "relative/path.py" not in prompt.SYSTEM_PROMPT
+    assert "relative/new_file.py" not in prompt.SYSTEM_PROMPT
 
 
 # ---------------------------------------------------------------- 3. Existing 0-byte file & missing-file hints
@@ -389,10 +382,10 @@ def test_content_edit_populates_existing_zero_byte_file_and_preserves_mode_and_p
     git(repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "mode")
 
     patch_path = tmp_path / "empty.patch"
-    edits = write_edits(tmp_path, {"edits": [{"path": "pkg/__init__.py", "content": "VERSION = '1'\n"}]})
-    rc = main(apply_args(
+    edits_file = write_edits(tmp_path, {"edits": [{"path": "pkg/__init__.py", "content": "VERSION = '1'\n"}]})
+    rc = cli.main(apply_args(
         repo,
-        edits,
+        edits_file,
         "--dry-run",
         "--patch-out", str(patch_path),
         allow=("pkg/__init__.py",),
@@ -403,7 +396,7 @@ def test_content_edit_populates_existing_zero_byte_file_and_preserves_mode_and_p
     assert "/dev/null" not in patch_text
     subprocess.run(["git", "-C", str(repo), "apply", "--check", str(patch_path)], check=True)
 
-    rc2 = main(apply_args(repo, edits, allow=("pkg/__init__.py",)))
+    rc2 = cli.main(apply_args(repo, edits_file, allow=("pkg/__init__.py",)))
     assert rc2 == 0
     assert init_file.read_text(encoding="utf-8") == "VERSION = '1'\n"
     assert stat.S_IMODE(init_file.stat().st_mode) == 0o755
@@ -413,8 +406,8 @@ def test_zero_byte_file_empty_content_rejected_as_noop(tmp_path):
     root = tmp_path / "wt"
     root.mkdir()
     (root / "empty.txt").write_bytes(b"")
-    with pytest.raises(EditError, match="no change"):
-        stage_edits(root, {"edits": [{"path": "empty.txt", "content": ""}]}, ("empty.txt",))
+    with pytest.raises(edits.EditError, match="no change"):
+        edits.stage_edits(root, {"edits": [{"path": "empty.txt", "content": ""}]}, ("empty.txt",))
 
 
 def test_zero_byte_file_rollback_restores_file_instead_of_deleting(tmp_path):
@@ -422,8 +415,8 @@ def test_zero_byte_file_rollback_restores_file_instead_of_deleting(tmp_path):
     hook = repo / ".git" / "hooks" / "pre-commit"
     hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
     hook.chmod(0o755)
-    edits = write_edits(tmp_path, {"edits": [{"path": "empty.txt", "content": "hello\n"}]})
-    assert main(apply_args(repo, edits, allow=("empty.txt",))) == 2
+    edits_file = write_edits(tmp_path, {"edits": [{"path": "empty.txt", "content": "hello\n"}]})
+    assert cli.main(apply_args(repo, edits_file, allow=("empty.txt",))) == 2
     assert (repo / "empty.txt").exists()
     assert (repo / "empty.txt").read_bytes() == b""
     assert git(repo, "status", "--porcelain", "--untracked-files=all") == ""
@@ -435,8 +428,8 @@ def test_symlink_to_zero_byte_file_still_rejected(tmp_path):
     root = tmp_path / "wt"
     root.mkdir()
     (root / "link.txt").symlink_to(outside)
-    with pytest.raises(EditError, match="symlinked"):
-        stage_edits(root, {"edits": [{"path": "link.txt", "content": "hack\n"}]}, ("link.txt",))
+    with pytest.raises(edits.EditError, match="symlinked"):
+        edits.stage_edits(root, {"edits": [{"path": "link.txt", "content": "hack\n"}]}, ("link.txt",))
     assert outside.read_bytes() == b""
 
 
@@ -444,8 +437,8 @@ def test_content_edit_rejects_non_empty_existing_file_with_old_new_hint(tmp_path
     root = tmp_path / "wt"
     root.mkdir()
     (root / "nonempty.txt").write_text("hi\n", encoding="utf-8")
-    with pytest.raises(EditError) as info:
-        stage_edits(root, {"edits": [{"path": "nonempty.txt", "content": "overwrite\n"}]}, ("nonempty.txt",))
+    with pytest.raises(edits.EditError) as info:
+        edits.stage_edits(root, {"edits": [{"path": "nonempty.txt", "content": "overwrite\n"}]}, ("nonempty.txt",))
     msg = str(info.value)
     assert "already exists" in msg
     assert "'old'/'new'" in msg
@@ -454,16 +447,17 @@ def test_content_edit_rejects_non_empty_existing_file_with_old_new_hint(tmp_path
 def test_missing_file_old_new_error_and_prompt_hint(tmp_path):
     root = tmp_path / "wt"
     root.mkdir()
-    with pytest.raises(EditError) as info:
-        stage_edits(root, {"edits": [{"path": "missing.py", "old": "a", "new": "b"}]}, ("missing.py",))
+    with pytest.raises(edits.EditError) as info:
+        edits.stage_edits(root, {"edits": [{"path": "missing.py", "old": "a", "new": "b"}]}, ("missing.py",))
     assert "use 'content' instead of 'old'/'new' to create a new file" in str(info.value)
 
     (root / "empty.py").write_bytes(b"")
-    preloaded, missing = preload_files(root, ("empty.py", "missing.py"))
+    preloaded, missing = prompt.preload_files(root, ("empty.py", "missing.py"))
     assert missing == ["missing.py"]
     assert "(empty 0-byte file)" in preloaded
-    prompt = build_user_prompt("create missing", ("empty.py", "missing.py"), preloaded=preloaded, missing=missing)
-    assert "must be created with a 'content' edit; omit 'old'/'new'" in prompt
+    user_text = prompt.build_user_prompt("create missing", ("empty.py", "missing.py"),
+                                         preloaded=preloaded, missing=missing)
+    assert "must be created with a 'content' edit; omit 'old'/'new'" in user_text
 
 
 # ---------------------------------------------------------------- 4. --context and --goal-file
@@ -471,7 +465,7 @@ def test_missing_file_old_new_error_and_prompt_hint(tmp_path):
 def test_context_preloads_read_only_and_rejects_edits_to_context_files(repo, fake_model, capsys):
     # First: valid edit to allowed file while reading context files.
     with fake_model(FIX) as srv:
-        rc = main(edit_args(repo, srv.url, "--context", "util.py", "pkg/mod.py", "--json"))
+        rc = cli.main(edit_args(repo, srv.url, "--context", "util.py", "pkg/mod.py", "--json"))
     assert rc == 0
     assert receipt(capsys)["status"] == "applied"
     user_prompt = srv.requests[0][1]["messages"][1]["content"]
@@ -485,7 +479,7 @@ def test_context_preloads_read_only_and_rejects_edits_to_context_files(repo, fak
     # Second: model tries to edit a --context-only file -> MUST be rejected as out-of-scope!
     bad = {"edits": [{"path": "util.py", "old": "VALUE = 1", "new": "VALUE = 999"}]}
     with fake_model(bad) as srv:
-        rc2 = main(edit_args(repo, srv.url, "--context", "util.py", "--json"))
+        rc2 = cli.main(edit_args(repo, srv.url, "--context", "util.py", "--json"))
     assert rc2 == 1
     data = receipt(capsys)
     assert data["status"] == "rejected"
@@ -495,7 +489,7 @@ def test_context_preloads_read_only_and_rejects_edits_to_context_files(repo, fak
 
 def test_context_overlapping_allow_is_not_duplicated_as_read_only(repo, fake_model):
     with fake_model(FIX) as srv:
-        rc = main(edit_args(repo, srv.url, "--context", "calc.py", "util.py"))
+        rc = cli.main(edit_args(repo, srv.url, "--context", "calc.py", "util.py"))
     assert rc == 0
     user_prompt = srv.requests[0][1]["messages"][1]["content"]
     ref_idx = user_prompt.index("## Reference files (read-only — do NOT edit)")
@@ -513,7 +507,7 @@ def test_context_overlapping_allow_is_not_duplicated_as_read_only(repo, fake_mod
 ])
 def test_context_rejects_unsafe_or_missing_paths_exit_2(repo, fake_model, bad_ctx):
     with fake_model(FIX) as srv:
-        rc = main(edit_args(repo, srv.url, "--context", bad_ctx))
+        rc = cli.main(edit_args(repo, srv.url, "--context", bad_ctx))
     assert rc == 2
     assert srv.requests == []
 
@@ -530,8 +524,8 @@ def test_context_rejects_symlink_file_and_symlink_dir_exit_2(repo, tmp_path, fak
     git(repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "symlinks")
 
     with fake_model(FIX) as srv:
-        assert main(edit_args(repo, srv.url, "--context", "sym.py")) == 2
-        assert main(edit_args(repo, srv.url, "--context", "linked/x.py")) == 2
+        assert cli.main(edit_args(repo, srv.url, "--context", "sym.py")) == 2
+        assert cli.main(edit_args(repo, srv.url, "--context", "linked/x.py")) == 2
     assert srv.requests == []
 
 
@@ -541,7 +535,7 @@ def test_goal_file_multiline_and_stdin(repo, tmp_path, fake_model):
     goal_path.write_text(multiline_goal, encoding="utf-8")
 
     with fake_model(FIX) as srv:
-        rc = main(edit_args(repo, srv.url, "--goal-file", str(goal_path), goal=None))
+        rc = cli.main(edit_args(repo, srv.url, "--goal-file", str(goal_path), goal=None))
     assert rc == 0
     user_prompt = srv.requests[0][1]["messages"][1]["content"]
     assert "Traceback:\n  assert add(2, 3) == 5" in user_prompt
@@ -551,7 +545,7 @@ def test_goal_file_multiline_and_stdin(repo, tmp_path, fake_model):
 def test_goal_file_stdin_dash(repo, fake_model, monkeypatch):
     monkeypatch.setattr(sys, "stdin", io.StringIO("Fix add() from stdin\nLine 2\n"))
     with fake_model(FIX) as srv:
-        rc = main(edit_args(repo, srv.url, "--goal-file", "-", goal=None))
+        rc = cli.main(edit_args(repo, srv.url, "--goal-file", "-", goal=None))
     assert rc == 0
     user_prompt = srv.requests[0][1]["messages"][1]["content"]
     assert "Fix add() from stdin\nLine 2" in user_prompt
@@ -561,21 +555,21 @@ def test_goal_and_goal_file_mutually_exclusive_and_validated(repo, tmp_path):
     goal_path = tmp_path / "goal.txt"
     goal_path.write_text("fix it\n", encoding="utf-8")
     # Both --goal and --goal-file -> exit 2
-    assert main(edit_args(repo, "http://127.0.0.1:9", "--goal-file", str(goal_path))) == 2
+    assert cli.main(edit_args(repo, "http://127.0.0.1:9", "--goal-file", str(goal_path))) == 2
     # Neither --goal nor --goal-file -> exit 2
-    assert main(edit_args(repo, "http://127.0.0.1:9", goal=None)) == 2
+    assert cli.main(edit_args(repo, "http://127.0.0.1:9", goal=None)) == 2
     # Empty --goal-file -> exit 2
     empty_goal = tmp_path / "empty.txt"
     empty_goal.write_text("   \n\t\n", encoding="utf-8")
-    assert main(edit_args(repo, "http://127.0.0.1:9", "--goal-file", str(empty_goal), goal=None)) == 2
+    assert cli.main(edit_args(repo, "http://127.0.0.1:9", "--goal-file", str(empty_goal), goal=None)) == 2
     # Missing --goal-file -> exit 2
-    assert main(edit_args(repo, "http://127.0.0.1:9", "--goal-file", str(tmp_path / "no_such.txt"), goal=None)) == 2
+    assert cli.main(edit_args(repo, "http://127.0.0.1:9", "--goal-file", str(tmp_path / "no_such.txt"), goal=None)) == 2
     # Directory --goal-file -> exit 2
-    assert main(edit_args(repo, "http://127.0.0.1:9", "--goal-file", str(tmp_path), goal=None)) == 2
+    assert cli.main(edit_args(repo, "http://127.0.0.1:9", "--goal-file", str(tmp_path), goal=None)) == 2
     # NUL byte --goal-file -> exit 2
     nul_goal = tmp_path / "nul.txt"
     nul_goal.write_bytes(b"fix\x00it\n")
-    assert main(edit_args(repo, "http://127.0.0.1:9", "--goal-file", str(nul_goal), goal=None)) == 2
+    assert cli.main(edit_args(repo, "http://127.0.0.1:9", "--goal-file", str(nul_goal), goal=None)) == 2
 
 
 def test_edit_help_lists_new_flags():
