@@ -634,3 +634,92 @@ def test_edit_rejects_zero_timeout(repo, capsys):
     rc = cli.main(edit_args(repo, "http://127.0.0.1:9", "--timeout", "0"))
     assert rc == 2
     assert "--timeout must be positive" in capsys.readouterr().err
+
+
+def test_mismatch_hint_reports_raw_indentation_and_anchor_on_partial_or_missing_snippet(tmp_path):
+    root = tmp_path / "wt"
+    root.mkdir()
+    baseline = (
+        '{\n'
+        ' "server": {\n'
+        '  "names": [\n'
+        '   "playtest_proxy",\n'
+        '   "pref_key",\n'
+        '   "project_sort",\n'
+        '   "queue_counts"\n'
+        '  ]\n'
+        ' }\n'
+        '}\n'
+    )
+    (root / "surface_baseline.json").write_text(baseline, encoding="utf-8")
+
+    # 1. Pure indentation mismatch (1-space JSON vs 4-space guess) reveals exact raw line
+    with pytest.raises(edits.EditError) as info_ws:
+        edits.stage_edits(
+            root,
+            {"edits": [{"path": "surface_baseline.json", "old": '    "playtest_proxy",', "new": '    "x",'}]},
+            ("surface_baseline.json",),
+        )
+    msg_ws = str(info_ws.value)
+    assert "line 4" in msg_ws
+    assert "indentation" in msg_ws
+    assert 'actual=\'   "playtest_proxy",\'' in msg_ws
+
+    # 2. Skipped intermediate line (partial mismatch) anchors on matching line with actual text
+    with pytest.raises(edits.EditError) as info_skip:
+        edits.stage_edits(
+            root,
+            {
+                "edits": [{
+                    "path": "surface_baseline.json",
+                    "old": '   "playtest_proxy",\n   "project_sort",',
+                    "new": '   "playtest_proxy",\n   "promote_site_proxy",\n   "project_sort",',
+                }]
+            },
+            ("surface_baseline.json",),
+        )
+    msg_skip = str(info_skip.value)
+    assert "matched 0 times" in msg_skip
+    assert "line 4" in msg_skip
+    assert 'actual=\'   "playtest_proxy",\'' in msg_skip
+
+    # 3. Line 1 absent, line 2 matches -> falls back to line 2 anchor
+    with pytest.raises(edits.EditError) as info_second:
+        edits.stage_edits(
+            root,
+            {
+                "edits": [{
+                    "path": "surface_baseline.json",
+                    "old": '   "nonexistent_key",\n   "project_sort",',
+                    "new": '   "project_sort",',
+                }]
+            },
+            ("surface_baseline.json",),
+        )
+    msg_second = str(info_second.value)
+    assert "line 6" in msg_second
+    assert 'actual=\'   "project_sort",\'' in msg_second
+
+    # 4. No line exists anywhere -> reports bounded preview of rejected 'old'
+    long_missing = "x" * 100
+    with pytest.raises(edits.EditError) as info_none:
+        edits.stage_edits(
+            root,
+            {"edits": [{"path": "surface_baseline.json", "old": long_missing, "new": "y"}]},
+            ("surface_baseline.json",),
+        )
+    msg_none = str(info_none.value)
+    assert "not found in file" in msg_none
+    assert ("x" * 57 + "...") in msg_none
+    assert ("x" * 58) not in msg_none
+    # Boundary: exact 60-char missing line is NOT clipped
+    exact_missing = "z" * 60
+    with pytest.raises(edits.EditError) as info_exact:
+        edits.stage_edits(
+            root,
+            {"edits": [{"path": "surface_baseline.json", "old": exact_missing, "new": "y"}]},
+            ("surface_baseline.json",),
+        )
+    msg_exact = str(info_exact.value)
+    assert exact_missing in msg_exact
+    assert "..." not in msg_exact

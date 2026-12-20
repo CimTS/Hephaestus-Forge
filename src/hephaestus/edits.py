@@ -197,6 +197,15 @@ def _is_pure_crlf(text: str) -> bool:
     return "\r\n" in text and "\n" not in text.replace("\r\n", "")
 
 
+_HINT_PREVIEW_CHARS = 60
+
+
+def _clip_hint_text(text: str) -> str:
+    if len(text) <= _HINT_PREVIEW_CHARS:
+        return text
+    return text[: _HINT_PREVIEW_CHARS - 3] + "..."
+
+
 def _mismatch_hint(current: str, old: str) -> str:
     """Return an actionable diagnostic suffix when an 'old' snippet matches 0 times."""
     cur_norm = current.replace("\r\n", "\n")
@@ -218,10 +227,10 @@ def _mismatch_hint(current: str, old: str) -> str:
             )
 
     if any(line.strip() for line in old_lines):
+        old_stripped = [line.strip() for line in old_lines]
+        cur_stripped = [line.strip() for line in cur_lines]
         window = len(old_lines)
         if window <= len(cur_lines):
-            old_stripped = [line.strip() for line in old_lines]
-            cur_stripped = [line.strip() for line in cur_lines]
             matches = [
                 idx + 1
                 for idx in range(len(cur_stripped) - window + 1)
@@ -236,9 +245,10 @@ def _mismatch_hint(current: str, old: str) -> str:
                     if cur_ws[idx : idx + window] == old_ws
                 ]
             if len(matches) == 1:
+                actual = _clip_hint_text(cur_lines[matches[0] - 1])
                 return (
                     f"; hint: whitespace/indentation differs near line {matches[0]} "
-                    "(copy exact indentation and spacing)"
+                    f"(actual={actual!r}; copy exact indentation and spacing)"
                 )
             if len(matches) > 1:
                 listed = ", ".join(str(ln) for ln in matches[:3])
@@ -246,6 +256,18 @@ def _mismatch_hint(current: str, old: str) -> str:
                     f"; hint: whitespace/indentation differs near lines {listed} "
                     "(copy exact indentation and spacing)"
                 )
+        for candidate in old_stripped:
+            if not candidate:
+                continue
+            if candidate in cur_stripped:
+                ln = cur_stripped.index(candidate) + 1
+                actual = _clip_hint_text(cur_lines[ln - 1])
+                return (
+                    f"; hint: snippet diverged near line {ln} "
+                    f"(actual={actual!r}; copy exact consecutive lines)"
+                )
+        first_non_empty = next(line for line in old_stripped if line)
+        return f"; hint: line {_clip_hint_text(first_non_empty)!r} not found in file"
     return ""
 
 
