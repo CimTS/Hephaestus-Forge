@@ -299,6 +299,42 @@ def test_crlf_multiline_duplicate_still_rejected_strict_exact_once(tmp_path):
         edits.stage_edits(root, {"edits": [{"path": "dup.txt", "old": "a\nb", "new": "x\ny"}]}, ("dup.txt",))
 
 
+@pytest.mark.parametrize(("text", "old"), [
+    ("ababa", "aba"),
+    ("repeat\n" * 3, "repeat\nrepeat"),
+    ("repeat\r\n" * 3, "repeat\nrepeat"),
+])
+def test_overlapping_matches_reject_the_whole_batch(tmp_path, capsys, text, old):
+    repo = init_repo(tmp_path / "repo", {"first.txt": "before", "second.txt": text})
+    payload = {"edits": [
+        {"path": "first.txt", "old": "before", "new": "after"},
+        {"path": "second.txt", "old": old, "new": "replacement"},
+    ]}
+    patch = tmp_path / "change.patch"
+    args = apply_args(repo, write_edits(tmp_path, payload), "--json", "--no-commit",
+                      "--patch-out", str(patch), allow=("first.txt", "second.txt"))
+
+    assert cli.main(args) == 1
+    data = receipt(capsys)
+    assert data["status"] == "rejected"
+    assert "edit[1]" in data["detail"] and "second.txt" in data["detail"]
+    assert "overlapping matches" in data["detail"] and "need exactly 1" in data["detail"]
+    assert data["edits_applied"] == 0 and data["files_changed"] == []
+    assert (repo / "first.txt").read_bytes() == b"before"
+    assert (repo / "second.txt").read_bytes() == text.encode()
+    assert not patch.exists()
+    assert git(repo, "status", "--porcelain") == ""
+
+
+def test_crlf_repeated_lines_with_a_unique_match_remain_editable(tmp_path):
+    target = tmp_path / "lines.txt"
+    target.write_bytes(b"start\r\nrepeat\r\nrepeat\r\nend\r\n")
+    payload = {"edits": [{"path": target.name, "old": "repeat\nrepeat", "new": "one\ntwo"}]}
+    staged = edits.stage_edits(tmp_path, payload, (target.name,))
+    edits.write_staged(staged)
+    assert target.read_bytes() == b"start\r\none\r\ntwo\r\nend\r\n"
+
+
 def test_crlf_single_line_old_with_multiline_lf_new_preserves_pure_crlf(tmp_path):
     root = tmp_path / "wt"
     root.mkdir()

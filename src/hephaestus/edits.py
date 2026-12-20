@@ -316,32 +316,23 @@ def stage_edits(root: Path, payload: object, allowed_files: Sequence[str]) -> St
             new = item["new"]
             if not old:
                 raise EditError(f"edit[{idx}] 'old' snippet is empty")
-            count = current.count(old)
-            if count == 1:
-                replacement = new
-                if "\n" not in old and _is_pure_crlf(current) and "\n" in new and "\r" not in new:
-                    replacement = new.replace("\n", "\r\n")
-                staged[target] = current.replace(old, replacement, 1)
-            elif count == 0 and "\r\n" in current and "\r" not in old and "\n" in old:
-                old_crlf = old.replace("\n", "\r\n")
-                crlf_count = current.count(old_crlf)
-                if crlf_count == 1:
-                    new_crlf = new.replace("\n", "\r\n") if "\r" not in new else new
-                    staged[target] = current.replace(old_crlf, new_crlf, 1)
-                elif crlf_count > 1:
-                    raise EditError(
-                        f"edit[{idx}] 'old' matched {crlf_count} times in {item['path']} (need exactly 1)"
-                    )
-                else:
-                    hint = _mismatch_hint(current, old)
-                    raise EditError(
-                        f"edit[{idx}] 'old' matched 0 times in {item['path']} (need exactly 1){hint}"
-                    )
-            else:
+            snippet = old
+            count = current.count(snippet)
+            if count == 0 and "\r\n" in current and "\r" not in old and "\n" in old:
+                snippet = old.replace("\n", "\r\n")
+                count = current.count(snippet)
+            if count != 1:
                 hint = _mismatch_hint(current, old) if count == 0 else ""
                 raise EditError(
                     f"edit[{idx}] 'old' matched {count} times in {item['path']} (need exactly 1){hint}"
                 )
+            # str.count only counts disjoint matches. A second start can lie inside the first.
+            if current.find(snippet) != current.rfind(snippet):
+                raise EditError(f"edit[{idx}] 'old' has overlapping matches in {item['path']} (need exactly 1)")
+            preserve_crlf = snippet != old or ("\n" not in old and _is_pure_crlf(current))
+            if preserve_crlf and "\n" in new and "\r" not in new:
+                new = new.replace("\n", "\r\n")
+            staged[target] = current.replace(snippet, new, 1)
         else:
             raise EditError(f"edit[{idx}] needs either ('old', 'new') or 'content'")
     _check_fs_conflicts(root, list(staged))
