@@ -618,4 +618,19 @@ def test_edit_help_lists_new_flags():
     )
     assert res.returncode == 0
     for flag in ("--goal-file", "--context", "--reasoning-effort", "--max-tokens", "--num-ctx", "--temperature"):
-        assert flag in res.stdout, flag
+        assert flag in res.stdout
+
+
+def test_error_snippet_truncation_stays_within_max_chars():
+    from hephaestus import client
+
+    raw = "a" * (client.MAX_ERROR_SNIPPET_CHARS + 50)
+    snippet = client._sanitize_error_snippet(raw)
+    assert snippet.endswith("...")
+    assert len(snippet) == client.MAX_ERROR_SNIPPET_CHARS
+
+
+def test_edit_rejects_zero_timeout(repo, capsys):
+    rc = cli.main(edit_args(repo, "http://127.0.0.1:9", "--timeout", "0"))
+    assert rc == 2
+    assert "--timeout must be positive" in capsys.readouterr().err
