@@ -653,12 +653,13 @@ def test_mismatch_hint_reports_raw_indentation_and_anchor_on_partial_or_missing_
     )
     (root / "surface_baseline.json").write_text(baseline, encoding="utf-8")
 
-    # 1. Pure indentation mismatch (1-space JSON vs 4-space guess) reveals exact raw line
+    # 1. Pure indentation mismatch on non-JSON file reveals exact raw line
+    (root / "surface_baseline.txt").write_text(baseline, encoding="utf-8")
     with pytest.raises(edits.EditError) as info_ws:
         edits.stage_edits(
             root,
-            {"edits": [{"path": "surface_baseline.json", "old": '    "playtest_proxy",', "new": '    "x",'}]},
-            ("surface_baseline.json",),
+            {"edits": [{"path": "surface_baseline.txt", "old": '    "playtest_proxy",', "new": '    "x",'}]},
+            ("surface_baseline.txt",),
         )
     msg_ws = str(info_ws.value)
     assert "line 4" in msg_ws
@@ -723,3 +724,188 @@ def test_mismatch_hint_reports_raw_indentation_and_anchor_on_partial_or_missing_
     msg_exact = str(info_exact.value)
     assert exact_missing in msg_exact
     assert "..." not in msg_exact
+
+
+def test_json_indent_fallback_preserves_indent_and_handles_edge_cases(tmp_path):
+    root = tmp_path / "wt"
+    root.mkdir()
+    baseline = (
+        '{\n'
+        ' "server": {\n'
+        '  "names": [\n'
+        '   "playtest_proxy",\n'
+        '   "pref_key",\n'
+        '   "project_sort"\n'
+        '  ]\n'
+        ' }\n'
+        '}\n'
+    )
+    (root / "surface_baseline.json").write_text(baseline, encoding="utf-8")
+
+    # 1-space JSON (3-space array entries) edited with 4-space old/new keeps 3-space indent
+    staged = edits.stage_edits(
+        root,
+        {
+            "edits": [{
+                "path": "surface_baseline.json",
+                "old": '    "playtest_proxy",\n    "pref_key",',
+                "new": '    "playtest_proxy",\n    "promote_site_proxy",\n    "pref_key",',
+            }]
+        },
+        ("surface_baseline.json",),
+    )
+    edits.write_staged(staged)
+    updated = (root / "surface_baseline.json").read_text(encoding="utf-8")
+    assert json.loads(updated)["server"]["names"] == [
+        "playtest_proxy",
+        "promote_site_proxy",
+        "pref_key",
+        "project_sort",
+    ]
+    assert '\n   "promote_site_proxy",\n' in updated
+    assert '\n    "promote_site_proxy",\n' not in updated
+
+    # Positive delta (2-space old/new against 3-space file) + uppercase .JSON suffix
+    (root / "UPPER.JSON").write_text(baseline, encoding="utf-8")
+    staged_upper = edits.stage_edits(
+        root,
+        {
+            "edits": [{
+                "path": "UPPER.JSON",
+                "old": '  "playtest_proxy",\n  "pref_key",',
+                "new": '  "playtest_proxy",\n  "pref_key",\n  "extra_key",',
+            }]
+        },
+        ("UPPER.JSON",),
+    )
+    edits.write_staged(staged_upper)
+    upper_text = (root / "UPPER.JSON").read_text(encoding="utf-8")
+    assert '\n   "extra_key",\n' in upper_text
+    assert json.loads(upper_text)["server"]["names"][2] == "extra_key"
+
+    # Clamping when new has less leading indent than old (delta=-3, new line has 2sp -> 0sp)
+    (root / "clamp.json").write_text('{\n "a": 1,\n "b": 2\n}\n', encoding="utf-8")
+    staged_clamp = edits.stage_edits(
+        root,
+        {
+            "edits": [{
+                "path": "clamp.json",
+                "old": '    "a": 1,',
+                "new": '  "a": 10,\n    "c": 3,',
+            }]
+        },
+        ("clamp.json",),
+    )
+    edits.write_staged(staged_clamp)
+    clamp_text = (root / "clamp.json").read_text(encoding="utf-8")
+    assert json.loads(clamp_text) == {"a": 10, "c": 3, "b": 2}
+    assert '\n"a": 10,\n "c": 3,\n' in clamp_text
+
+    # CRLF preservation through JSON indentation fallback
+    crlf_path = root / "crlf.json"
+    crlf_path.write_bytes(b'{\r\n "k": [\r\n  "one",\r\n  "two"\r\n ]\r\n}\r\n')
+    staged_crlf = edits.stage_edits(
+        root,
+        {
+            "edits": [{
+                "path": "crlf.json",
+                "old": '    "one",',
+                "new": '    "one",\n    "one_half",',
+            }]
+        },
+        ("crlf.json",),
+    )
+    edits.write_staged(staged_crlf)
+    raw = crlf_path.read_bytes()
+    assert b'\r\n  "one_half",\r\n' in raw
+    assert b"\n" not in raw.replace(b"\r\n", b"")
+    assert json.loads(raw.decode("utf-8")) == {"k": ["one", "one_half", "two"]}
+
+    # Exact match on .json is still preferred without re-indentation
+    (root / "exact.json").write_text('{\n  "k": 1\n}\n', encoding="utf-8")
+    staged_exact = edits.stage_edits(
+        root,
+        {"edits": [{"path": "exact.json", "old": '  "k": 1', "new": '    "k": 2'}]},
+        ("exact.json",),
+    )
+    edits.write_staged(staged_exact)
+    assert (root / "exact.json").read_text(encoding="utf-8") == '{\n    "k": 2\n}\n'
+
+    # Preserves missing trailing newline and blank lines in new
+    (root / "noeol.json").write_text('{\n "x": 1\n}', encoding="utf-8")
+    staged_noeol = edits.stage_edits(
+        root,
+        {"edits": [{"path": "noeol.json", "old": '    "x": 1\n  }', "new": '    "x": 2,\n\n    "y": 3\n  }'}]},
+        ("noeol.json",),
+    )
+    edits.write_staged(staged_noeol)
+    noeol_text = (root / "noeol.json").read_text(encoding="utf-8")
+    assert not noeol_text.endswith("\n")
+    assert '\n "x": 2,\n\n "y": 3\n}' in noeol_text
+    assert json.loads(noeol_text) == {"x": 2, "y": 3}
+
+
+def test_json_indent_fallback_rejects_ambiguous_invalid_and_non_json(tmp_path):
+    root = tmp_path / "wt"
+    root.mkdir()
+
+    # 1. Ambiguous stripped match (len(matches) > 1) is rejected with mismatch hint
+    ambig = '{\n "a": {\n  "flag": false\n },\n "b": {\n  "flag": false\n }\n}\n'
+    (root / "ambig.json").write_text(ambig, encoding="utf-8")
+    with pytest.raises(edits.EditError) as info_ambig:
+        edits.stage_edits(
+            root,
+            {"edits": [{"path": "ambig.json", "old": '    "flag": false', "new": '    "flag": true'}]},
+            ("ambig.json",),
+        )
+    assert "matched 0 times" in str(info_ambig.value)
+    assert "lines 3, 6" in str(info_ambig.value)
+    assert (root / "ambig.json").read_text(encoding="utf-8") == ambig
+
+    # 2. Fallback edit producing invalid JSON (missing comma) is rejected and file stays untouched
+    valid = '{\n "items": [\n  "alpha",\n  "beta"\n ]\n}\n'
+    (root / "broken.json").write_text(valid, encoding="utf-8")
+    with pytest.raises(edits.EditError) as info_bad:
+        edits.stage_edits(
+            root,
+            {
+                "edits": [{
+                    "path": "broken.json",
+                    "old": '    "alpha",',
+                    "new": '    "alpha"\n    "gamma",',
+                }]
+            },
+            ("broken.json",),
+        )
+    assert "invalid JSON" in str(info_bad.value)
+    assert (root / "broken.json").read_text(encoding="utf-8") == valid
+
+    # 3. Whitespace-only old snippet on .json is rejected
+    with pytest.raises(edits.EditError) as info_ws_only:
+        edits.stage_edits(
+            root,
+            {"edits": [{"path": "broken.json", "old": "   \n   ", "new": "  "}]},
+            ("broken.json",),
+        )
+    assert "matched 0 times" in str(info_ws_only.value)
+
+    # 4. Non-.json (.py) indentation mismatch is STILL rejected with indentation hint
+    py_src = "def greet():\n    return 'hi'\n"
+    (root / "app.py").write_text(py_src, encoding="utf-8")
+    with pytest.raises(edits.EditError) as info_py:
+        edits.stage_edits(
+            root,
+            {
+                "edits": [{
+                    "path": "app.py",
+                    "old": "def greet():\n  return 'hi'",
+                    "new": "def greet():\n  return 'bye'",
+                }]
+            },
+            ("app.py",),
+        )
+    msg_py = str(info_py.value)
+    assert "matched 0 times" in msg_py
+    assert "line 1" in msg_py
+    assert "indentation" in msg_py
+    assert (root / "app.py").read_text(encoding="utf-8") == py_src

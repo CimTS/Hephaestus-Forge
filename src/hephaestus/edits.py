@@ -271,6 +271,45 @@ def _mismatch_hint(current: str, old: str) -> str:
     return ""
 
 
+
+def _apply_json_indent_fallback(current: str, old: str, new: str) -> str | None:
+    """Strictly fail-closed unique line-stripped indentation fallback for .json files."""
+    old_lines = old.replace("\r\n", "\n").splitlines()
+    if not any(line.strip() for line in old_lines):
+        return None
+    cur_lines_keep = current.splitlines(keepends=True)
+    cur_lines = [line.rstrip("\r\n") for line in cur_lines_keep]
+    window = len(old_lines)
+    old_stripped = [line.strip() for line in old_lines]
+    cur_stripped = [line.strip() for line in cur_lines]
+    matches = [
+        idx
+        for idx in range(len(cur_stripped) - window + 1)
+        if cur_stripped[idx : idx + window] == old_stripped
+    ]
+    if len(matches) != 1:
+        return None
+    start = matches[0]
+    anchor_offset = next(i for i, line in enumerate(old_lines) if line.strip())
+    cur_anchor = cur_lines[start + anchor_offset]
+    old_anchor = old_lines[anchor_offset]
+    delta = (len(cur_anchor) - len(cur_anchor.lstrip(" "))) - (len(old_anchor) - len(old_anchor.lstrip(" ")))
+    matched_slice = cur_lines_keep[start : start + window]
+    eol = "\r\n" if any(line.endswith("\r\n") for line in matched_slice) else "\n"
+    last_has_eol = matched_slice[-1].endswith(("\r\n", "\n"))
+    new_lines = new.replace("\r\n", "\n").splitlines()
+    reindented: list[str] = []
+    for i, line in enumerate(new_lines):
+        if line.strip():
+            lead = max(0, (len(line) - len(line.lstrip(" "))) + delta)
+            body = (" " * lead) + line.lstrip(" ")
+        else:
+            body = ""
+        suffix = eol if (i < len(new_lines) - 1 or last_has_eol) else ""
+        reindented.append(body + suffix)
+    return "".join(cur_lines_keep[:start]) + "".join(reindented) + "".join(cur_lines_keep[start + window :])
+
+
 def stage_edits(root: Path, payload: object, allowed_files: Sequence[str]) -> StagedEdits:
     """Validate the whole edit set against the current tree without writing anything."""
     if not isinstance(payload, dict):
@@ -343,6 +382,17 @@ def stage_edits(root: Path, payload: object, allowed_files: Sequence[str]) -> St
             if count == 0 and "\r\n" in current and "\r" not in old and "\n" in old:
                 snippet = old.replace("\n", "\r\n")
                 count = current.count(snippet)
+            if count == 0 and target.suffix.lower() == ".json":
+                candidate = _apply_json_indent_fallback(current, old, new)
+                if candidate is not None:
+                    try:
+                        json.loads(candidate)
+                    except ValueError as exc:
+                        raise EditError(
+                            f"edit[{idx}] JSON indentation fallback produced invalid JSON in {item['path']}: {exc}"
+                        ) from exc
+                    staged[target] = candidate
+                    continue
             if count != 1:
                 hint = _mismatch_hint(current, old) if count == 0 else ""
                 raise EditError(
