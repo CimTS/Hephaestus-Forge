@@ -49,7 +49,7 @@ def git(repo: Path | None, *args: str, check: bool = True) -> subprocess.Complet
     try:
         result = subprocess.run(argv, capture_output=True, text=True, env=_env(), timeout=GIT_TIMEOUT,
                                 stdin=subprocess.DEVNULL, check=False)
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
         raise GitError(f"git could not run: {type(exc).__name__}") from exc
     if check and result.returncode != 0:
         raise GitError(f"git {args[0] if args else ''} failed: {' '.join(result.stderr.split())[:300]}")
@@ -62,7 +62,7 @@ def git_bytes(repo: Path | None, *args: str, check: bool = True,
     try:
         result = subprocess.run(argv, capture_output=True, env=env if env is not None else _env(),
                                 timeout=GIT_TIMEOUT, stdin=subprocess.DEVNULL, check=False)
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
         raise GitError(f"git could not run: {type(exc).__name__}") from exc
     if check and result.returncode != 0:
         stderr = result.stderr.decode("utf-8", errors="replace")
@@ -283,11 +283,13 @@ def commit_files(root: Path, files: Sequence[str], message: str, *,
     try:
         git(root, "add", "--", *files)
         git(root, *COMMIT_IDENTITY, "commit", "--quiet", "-m", message, "--", *files)
-    except GitError as exc:
+    except (GitError, ValueError) as exc:
         landed = head_sha(root)
         finish_rollback(root, base_head, files, landed if landed != base_head else None,
                         f"commit failed: {exc}")
-        raise
+        if isinstance(exc, GitError):
+            raise
+        raise GitError(f"commit failed: {exc}") from exc
     sha = head_sha(root)
     if sha is None:
         raise GitError("commit did not produce a HEAD")

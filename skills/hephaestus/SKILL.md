@@ -1,6 +1,7 @@
 ---
 name: hephaestus
 description: Make a small, bounded code change with a local LLM through Hephaestus-Forge (hephaestus), which applies exact search/replace edits only to explicitly allowed files, all-or-nothing, and commits them or writes a patch for an external verifier.
+license: Apache-2.0
 ---
 
 # Bounded local-LLM edits with Hephaestus-Forge
@@ -41,16 +42,25 @@ refused), `--timeout SEC` (default 300).
 
 More `edit` flags:
 
-- `--goal-file FILE`: read the goal from FILE, or from stdin with `-`. Use exactly one of `--goal` or
-  `--goal-file`. The text must be valid UTF-8, non-empty, without NUL bytes, and at most 256 KiB.
+- `--goal` / `--goal-file FILE`: the goal text must be non-empty, without NUL bytes, and at most
+  256 KiB. `--goal-file` reads FILE, or stdin with `-`. FILE must be a regular file. Use exactly one
+  of `--goal` or `--goal-file`.
 - `--context PATH [PATH ...]`: preload existing repository files as read-only reference. They are
   never added to `--allow`; an edit to a context-only file is rejected (exit 1). Bad context paths
   (missing, directory, symlink, outside the repo) exit 2.
 - `--reasoning-effort {low,medium,high,xhigh}`: for OpenAI-compatible reasoning models. Sends
-  `reasoning_effort` and `chat_template_kwargs.reasoning_effort`, and defaults `max_tokens` to 4096
-  unless `--max-tokens` is given. Not sent to native Ollama.
-- `--max-tokens N`: OpenAI `max_tokens` / Ollama `options.num_predict` (positive integer).
-- `--num-ctx N`: Ollama `options.num_ctx` only (positive integer).
+  `reasoning_effort` and `chat_template_kwargs.reasoning_effort`. If `--max-tokens` is omitted, sends
+  a derived `max_tokens`: `4096` when `--num-ctx` is also omitted, otherwise remaining context after
+  the estimated prompt and a safety margin. Not sent to native Ollama.
+- `--max-tokens N`: OpenAI `max_tokens` / Ollama `options.num_predict` (positive integer). Always
+  overrides the derived reasoning `max_tokens`.
+- `--num-ctx N`: context window size in tokens (positive integer). Sent as Ollama `options.num_ctx`;
+  not sent to OpenAI-compatible endpoints. Also sizes the preload budget, and with
+  `--reasoning-effort` and no `--max-tokens` sizes the derived reasoning `max_tokens`.
+- `--max-preload-bytes N`: maximum total bytes of preloaded `--allow` and `--context` files (positive
+  integer). Overrides the default 24 KiB / 48 KiB limits and any `--num-ctx` derived budget. Allowed
+  files over the per-file limit fail fast (exit 2); context files use the remaining budget after
+  allowed files and are omitted if they do not fit.
 - `--temperature FLOAT`: sampling temperature (default 0.0, must be non-negative).
 
 ## Edit behavior to know
@@ -59,9 +69,12 @@ More `edit` flags:
   existing non-empty file.
 - A multi-line `old` written with LF line endings also matches a CRLF file when the CRLF form occurs
   exactly once; the replacement is written with CRLF.
-- Copy `old` from raw file text, without the `N: ` line-number prefixes. If `old` matches 0 times,
-  `detail` may add a hint that the prefixes were included or that indentation/whitespace differs near
-  specific lines.
+- Copy `old` from raw file text, without the `N: ` line-number prefixes. Exact match is preferred.
+  If `old` matches 0 times, a strict uniform-indentation fallback may apply on any text file: the
+  stripped lines must match exactly one window, every non-empty line must share one indent shift,
+  and leading tabs reject the fallback. JSON files use a slightly more lenient historical variant
+  that still requires valid JSON. If the fallback does not apply, `detail` may add a hint that the
+  prefixes were included or that indentation/whitespace differs near specific lines.
 
 ## Exit codes
 

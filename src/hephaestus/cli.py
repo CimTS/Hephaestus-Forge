@@ -5,6 +5,7 @@ import argparse
 import json
 import math
 import os
+import stat
 import sys
 import tempfile
 import time
@@ -21,7 +22,9 @@ from hephaestus.client import (
 )
 from hephaestus.edits import (
     EditError,
+    default_create_mode,
     extract_json_object,
+    is_git_metadata_part,
     normalize_allowlist,
     normalize_context_paths,
     render_patch,
@@ -162,9 +165,31 @@ def _emit(receipt: dict, as_json: bool, code: int) -> int:
     return code
 
 
-def _load_edits_file(path: str) -> dict:
+def _require_regular_file(path: Path, flag: str) -> None:
+    """Reject FIFOs, devices, and other non-regular files before opening them."""
     try:
-        text = Path(path).expanduser().read_text(encoding="utf-8")
+        mode = path.stat().st_mode
+    except OSError as exc:
+        raise UsageError(f"cannot read {flag}: {type(exc).__name__}") from exc
+    if not stat.S_ISREG(mode):
+        raise UsageError(f"{flag} must be a regular file")
+
+
+def _validate_goal_text(goal: object, flag: str, *, require_nonempty: bool = True) -> str:
+    if not isinstance(goal, str) or (require_nonempty and not goal.strip()):
+        raise UsageError(f"{flag} must not be empty")
+    if "\x00" in goal:
+        raise UsageError(f"{flag} contains NUL bytes")
+    if len(goal.encode("utf-8")) > MAX_GOAL_BYTES:
+        raise UsageError(f"{flag} exceeds size limit")
+    return goal
+
+
+def _load_edits_file(path: str) -> dict:
+    target = Path(path).expanduser()
+    _require_regular_file(target, "--edits")
+    try:
+        text = target.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise UsageError(f"cannot read --edits file: {type(exc).__name__}") from exc
     try:
@@ -192,6 +217,7 @@ def _resolve_goal(args: argparse.Namespace) -> str:
             path = Path(goal_file).expanduser()
             if path.is_dir():
                 raise UsageError("--goal-file points at a directory")
+            _require_regular_file(path, "--goal-file")
             try:
                 with path.open("rb") as handle:
                     raw = handle.read(MAX_GOAL_BYTES + 1)
@@ -208,10 +234,7 @@ def _resolve_goal(args: argparse.Namespace) -> str:
         if not text.strip():
             raise UsageError("--goal-file must not be empty")
         return text
-    goal = args.goal
-    if not isinstance(goal, str) or not goal.strip():
-        raise UsageError("--goal must not be empty")
-    return goal
+    return _validate_goal_text(args.goal, "--goal")
 
 
 def _validate_patch_out(root: Path, raw_path: str) -> tuple[Path, str]:
@@ -225,7 +248,7 @@ def _validate_patch_out(root: Path, raw_path: str) -> tuple[Path, str]:
         raise UsageError("--patch-out refuses symlink destinations")
     if target.is_dir():
         raise UsageError("--patch-out points at a directory")
-    if ".git" in target.parts:
+    if any(is_git_metadata_part(part) for part in target.parts):
         raise UsageError("--patch-out refuses paths inside .git")
     parent = target.parent
     if not parent.exists() or not parent.is_dir():
@@ -235,7 +258,7 @@ def _validate_patch_out(root: Path, raw_path: str) -> tuple[Path, str]:
     except OSError as exc:
         raise UsageError(f"cannot resolve --patch-out parent directory: {type(exc).__name__}") from exc
     resolved_target = resolved_parent / target.name
-    if ".git" in resolved_target.parts:
+    if any(is_git_metadata_part(part) for part in resolved_target.parts):
         raise UsageError("--patch-out refuses paths inside .git")
     if resolved_target == root or resolved_target.is_relative_to(root):
         raise UsageError("--patch-out must be outside the target repository")
@@ -258,6 +281,10 @@ def _stage_patch_file(dest: Path, patch: str) -> Path:
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
+        if dest.exists() and dest.is_file() and not dest.is_symlink():
+            os.chmod(tmp, stat.S_IMODE(dest.stat().st_mode))
+        else:
+            os.chmod(tmp, default_create_mode())
     except OSError as exc:
         tmp.unlink(missing_ok=True)
         raise UsageError(f"could not write --patch-out file: {type(exc).__name__}") from exc
@@ -351,7 +378,7 @@ def run(args: argparse.Namespace, *, _metrics: dict | None = None) -> tuple[dict
                 detail = "model did not return a valid JSON object"
             raise ModelError(detail, metrics.get("http_status", 0), metrics=metrics)
     else:
-        goal = args.goal
+        goal = _validate_goal_text(args.goal, "--goal", require_nonempty=False)
         payload = _load_edits_file(args.edits)
 
     staged = stage_edits(root, payload, allowed)
@@ -414,7 +441,7 @@ def run(args: argparse.Namespace, *, _metrics: dict | None = None) -> tuple[dict
                 detail=str(exc),
                 metrics=metrics,
             ), EXIT_USAGE
-        except gitutil.GitError:
+        except (gitutil.GitError, ValueError):
             if staged_patch_tmp is not None:
                 staged_patch_tmp.unlink(missing_ok=True)
             if gitutil.head_sha(root) == snapshot.head:
