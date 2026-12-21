@@ -1,6 +1,7 @@
 """Strict parsing, validation and atomic application of structured search/replace edits."""
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
@@ -13,7 +14,6 @@ from pathlib import Path, PurePosixPath
 from hephaestus import gitutil
 
 MAX_EDITS = 32
-FENCE_RE = re.compile(r"\x60\x60\x60(?:json)?\s*(\{.*?\})\s*\x60\x60\x60", re.DOTALL)
 _LINE_NUM_PREFIX_RE = re.compile(r"^\d+: ")
 
 
@@ -25,26 +25,17 @@ def extract_json_object(text: str) -> dict | None:
     """Parse a JSON object from raw model output (tolerating markdown fences or surrounding prose)."""
     if not isinstance(text, str):
         return None
-    s = text.strip()
-    if not s:
+    # Parse the entire object span once. Picking a fence independently can
+    # silently select one of several competing edit sets.
+    opening = re.search(r"[\[{]", text)
+    if not opening:
         return None
-    for candidate in (s, *(m.group(1) for m in FENCE_RE.finditer(s))):
-        try:
-            obj = json.loads(candidate)
-            if isinstance(obj, dict):
-                return obj
-        except ValueError:
-            pass
-    start = s.find("{")
-    end = s.rfind("}")
-    if start >= 0 and end > start:
-        try:
-            obj = json.loads(s[start : end + 1])
-            if isinstance(obj, dict):
-                return obj
-        except ValueError:
-            pass
-    return None
+    end = max(text.rfind("}"), text.rfind("]"))
+    try:
+        obj = json.loads(text[opening.start() : end + 1])
+    except (ValueError, RecursionError):
+        return None
+    return obj if isinstance(obj, dict) else None
 
 
 def normalize_allowlist(root: Path, allowed: Sequence[str]) -> tuple[str, ...]:
@@ -184,6 +175,7 @@ class StagedEdits:
     original_bytes: dict[Path, bytes] = field(default_factory=dict)  # target -> original raw bytes
     original_modes: dict[Path, int] = field(default_factory=dict)    # target -> original file mode
     edits: int = 0
+    created_dirs: list[Path] = field(default_factory=list)
 
     @property
     def changed(self) -> list[Path]:
@@ -206,12 +198,17 @@ def _clip_hint_text(text: str) -> str:
     return text[: _HINT_PREVIEW_CHARS - 3] + "..."
 
 
+def file_lines(text: str) -> list[str]:
+    """Only LF and CRLF are file line endings. Other separators are content."""
+    return text.replace("\r\n", "\n").removesuffix("\n").split("\n") if text else []
+
+
 def _mismatch_hint(current: str, old: str) -> str:
     """Return an actionable diagnostic suffix when an 'old' snippet matches 0 times."""
     cur_norm = current.replace("\r\n", "\n")
     old_norm = old.replace("\r\n", "\n")
-    old_lines = old_norm.splitlines()
-    cur_lines = cur_norm.splitlines()
+    old_lines = file_lines(old)
+    cur_lines = file_lines(current)
     if not old_lines:
         return ""
 
@@ -286,11 +283,11 @@ def _apply_uniform_indent_fallback(
     zero (JSON ignores indentation, and the result must still parse). Every other file
     requires one uniform shift and rejects a line pushed below column zero.
     """
-    old_lines = old.replace("\r\n", "\n").splitlines()
+    old_lines = file_lines(old)
     if not any(line.strip() for line in old_lines):
         return None
-    cur_lines_keep = current.splitlines(keepends=True)
-    cur_lines = [line.rstrip("\r\n") for line in cur_lines_keep]
+    cur_lines_keep = io.StringIO(current).readlines()
+    cur_lines = file_lines(current)
     window = len(old_lines)
     old_stripped = [line.strip() for line in old_lines]
     cur_stripped = [line.strip() for line in cur_lines]
@@ -303,9 +300,12 @@ def _apply_uniform_indent_fallback(
         return None
     start = matches[0]
     matched_lines = cur_lines[start : start + window]
-    new_lines = new.replace("\r\n", "\n").splitlines()
-    checked = matched_lines + [line for line in old_lines + new_lines if line.strip()]
+    new_lines = file_lines(new)
+    checked = matched_lines + old_lines + new_lines
     if any("\t" in _leading_ws(line) for line in checked):
+        return None
+    if not legacy_json and any(actual.lstrip(" ") != expected.lstrip(" ")
+                               for actual, expected in zip(matched_lines, old_lines)):
         return None
     deltas = [
         len(_leading_ws(cur_lines[start + i])) - len(_leading_ws(line))
@@ -320,7 +320,7 @@ def _apply_uniform_indent_fallback(
     last_has_eol = matched_slice[-1].endswith(("\r\n", "\n"))
     reindented: list[str] = []
     for i, line in enumerate(new_lines):
-        if line.strip():
+        if line.strip(" "):
             lead = len(_leading_ws(line)) + delta
             if lead < 0:
                 if not legacy_json:
@@ -427,7 +427,7 @@ def stage_edits(root: Path, payload: object, allowed_files: Sequence[str]) -> St
             # str.count only counts disjoint matches. A second start can lie inside the first.
             if current.find(snippet) != current.rfind(snippet):
                 raise EditError(f"edit[{idx}] 'old' has overlapping matches in {item['path']} (need exactly 1)")
-            preserve_crlf = snippet != old or ("\n" not in old and _is_pure_crlf(current))
+            preserve_crlf = snippet != old or _is_pure_crlf(current)
             if preserve_crlf and "\n" in new and "\r" not in new:
                 new = new.replace("\n", "\r\n")
             staged[target] = current.replace(snippet, new, 1)
@@ -599,23 +599,30 @@ def write_staged(staged: StagedEdits) -> None:
             raise OSError(f"write failed ({exc}); rollback failed: {'; '.join(rollback_errors)}") from exc
         raise
 
+    staged.created_dirs = created_dirs
 
-def restore_originals(staged: StagedEdits) -> None:
-    """Undo written edits, preserving original bytes and permission bits."""
+
+def restore_originals(staged: StagedEdits) -> list[str]:
+    """Restore the pre-write snapshot. Attempt every target and return any failed paths."""
+    failed: list[str] = []
     for target in staged.changed:
-        old = staged.originals.get(target)
-        if old is None:
-            target.unlink(missing_ok=True)
-            cur = target.parent
-            while cur != staged.root and cur.is_dir() and not any(cur.iterdir()):
-                cur.rmdir()
-                cur = cur.parent
-        else:
-            orig_bytes = staged.original_bytes.get(target, old.encode("utf-8", errors="strict"))
-            orig_mode = staged.original_modes.get(target)
-            rb_tmp = _write_temp_sibling(target, orig_bytes, orig_mode)
-            try:
-                os.replace(rb_tmp, target)
-            except OSError:
-                rb_tmp.unlink(missing_ok=True)
-                raise
+        try:
+            _verify_no_symlinks(staged.root, target.parent)
+            if staged.originals[target] is None:
+                target.unlink(missing_ok=True)
+            else:
+                tmp = _write_temp_sibling(target, staged.original_bytes[target], staged.original_modes[target])
+                try:
+                    os.replace(tmp, target)
+                finally:
+                    tmp.unlink(missing_ok=True)
+        except (EditError, OSError):
+            failed.append(target.relative_to(staged.root).as_posix())
+    for directory in reversed(staged.created_dirs):
+        try:
+            _verify_no_symlinks(staged.root, directory)
+            if directory.is_dir() and not any(directory.iterdir()):
+                directory.rmdir()
+        except (EditError, OSError):
+            failed.append(directory.relative_to(staged.root).as_posix())
+    return failed

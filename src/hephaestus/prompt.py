@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from pathlib import Path
 
-from hephaestus.edits import MAX_EDITS
+from hephaestus.edits import MAX_EDITS, file_lines
 
 PRELOAD_MAX_FILE_BYTES = 24 * 1024
 PRELOAD_MAX_TOTAL_BYTES = 48 * 1024
@@ -174,7 +174,7 @@ def _preload_files_with_usage(
                 raise ValueError(f"allowed target '{norm}' contains NUL bytes (binary files are not supported)")
             continue
         try:
-            text = raw.decode("utf-8").replace("\r\n", "\n")
+            text = raw.decode("utf-8")
         except UnicodeDecodeError as exc:
             if strict:
                 raise ValueError(f"allowed target '{norm}' is not valid UTF-8 text") from exc
@@ -183,7 +183,7 @@ def _preload_files_with_usage(
         if not raw:
             sections.append(f"### File: {norm}\n(empty 0-byte file)")
             continue
-        numbered = "\n".join(f"{idx}: {line}" for idx, line in enumerate(text.splitlines(), start=1))
+        numbered = "\n".join(f"{idx}: {line}" for idx, line in enumerate(file_lines(text), start=1))
         sections.append(f"### File: {norm}\n{numbered}")
     return "\n\n".join(sections), missing, total
 
