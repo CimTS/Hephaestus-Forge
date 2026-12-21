@@ -396,6 +396,7 @@ def run(args: argparse.Namespace, *, _metrics: dict | None = None) -> tuple[dict
             commit_sha = gitutil.commit_files(
                 root, files, gitutil.commit_message(goal),
                 base_head=snapshot.head, expected_bytes=expected_bytes,
+                restore_worktree=lambda: restore_originals(staged),
             )
         except gitutil.IncompleteRollback as exc:
             if staged_patch_tmp is not None:
@@ -417,23 +418,6 @@ def run(args: argparse.Namespace, *, _metrics: dict | None = None) -> tuple[dict
         except gitutil.GitError:
             if staged_patch_tmp is not None:
                 staged_patch_tmp.unlink(missing_ok=True)
-            if gitutil.head_sha(root) == snapshot.head:
-                restore_originals(staged)
-                gitutil.restore_index(root, snapshot.head, files)
-                complete, residual, _head = gitutil.check_rollback(root, snapshot.head)
-                if not complete:
-                    metrics["elapsed_ms"] = int((time.monotonic() - started) * 1000)
-                    listed = ", ".join(residual)
-                    return _receipt(
-                        command, "incomplete_rollback",
-                        edits_applied=0,
-                        files_changed=[],
-                        commit_sha=None,
-                        residual_paths=residual,
-                        detail=f"commit failed and rollback incomplete: residual paths remain outside the "
-                               f"planned scope and were left untouched: {listed}",
-                        metrics=metrics,
-                    ), EXIT_USAGE
             raise
 
     if staged_patch_tmp is not None and patch_dest is not None:
@@ -445,7 +429,13 @@ def run(args: argparse.Namespace, *, _metrics: dict | None = None) -> tuple[dict
         except OSError as exc:
             staged_patch_tmp.unlink(missing_ok=True)
             if commit_sha is None:
-                restore_originals(staged)
+                failed = restore_originals(staged)
+                if failed:
+                    return _receipt(
+                        command, "incomplete_rollback", residual_paths=sorted(failed),
+                        detail=f"patch export failed and rollback incomplete: {', '.join(failed)}",
+                        metrics=metrics,
+                    ), EXIT_USAGE
                 raise UsageError(
                     f"could not write --patch-out file: {type(exc).__name__}; rolled back working tree edits"
                 ) from exc
