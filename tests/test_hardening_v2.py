@@ -653,12 +653,13 @@ def test_mismatch_hint_reports_raw_indentation_and_anchor_on_partial_or_missing_
     )
     (root / "surface_baseline.json").write_text(baseline, encoding="utf-8")
 
-    # 1. Pure indentation mismatch on non-JSON file reveals exact raw line
+    # 1. Tab-indented 'old' against a non-JSON file is not repaired by the fallback, so the
+    #    rejection still reveals the exact raw line
     (root / "surface_baseline.txt").write_text(baseline, encoding="utf-8")
     with pytest.raises(edits.EditError) as info_ws:
         edits.stage_edits(
             root,
-            {"edits": [{"path": "surface_baseline.txt", "old": '    "playtest_proxy",', "new": '    "x",'}]},
+            {"edits": [{"path": "surface_baseline.txt", "old": '\t"playtest_proxy",', "new": '    "x",'}]},
             ("surface_baseline.txt",),
         )
     msg_ws = str(info_ws.value)

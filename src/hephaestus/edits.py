@@ -272,8 +272,20 @@ def _mismatch_hint(current: str, old: str) -> str:
 
 
 
-def _apply_json_indent_fallback(current: str, old: str, new: str) -> str | None:
-    """Strictly fail-closed unique line-stripped indentation fallback for .json files."""
+def _leading_ws(line: str) -> str:
+    return line[: len(line) - len(line.lstrip(" \t"))]
+
+
+def _apply_uniform_indent_fallback(
+    current: str, old: str, new: str, *, legacy_json: bool = False
+) -> str | None:
+    """Strictly fail-closed unique line-stripped uniform indentation fallback for text files.
+
+    JSON callers pass legacy_json=True to keep the historical .json behavior: the shift is
+    taken from the first non-empty line only and an underflowing line is clamped to column
+    zero (JSON ignores indentation, and the result must still parse). Every other file
+    requires one uniform shift and rejects a line pushed below column zero.
+    """
     old_lines = old.replace("\r\n", "\n").splitlines()
     if not any(line.strip() for line in old_lines):
         return None
@@ -290,18 +302,30 @@ def _apply_json_indent_fallback(current: str, old: str, new: str) -> str | None:
     if len(matches) != 1:
         return None
     start = matches[0]
-    anchor_offset = next(i for i, line in enumerate(old_lines) if line.strip())
-    cur_anchor = cur_lines[start + anchor_offset]
-    old_anchor = old_lines[anchor_offset]
-    delta = (len(cur_anchor) - len(cur_anchor.lstrip(" "))) - (len(old_anchor) - len(old_anchor.lstrip(" ")))
+    matched_lines = cur_lines[start : start + window]
+    new_lines = new.replace("\r\n", "\n").splitlines()
+    checked = matched_lines + [line for line in old_lines + new_lines if line.strip()]
+    if any("\t" in _leading_ws(line) for line in checked):
+        return None
+    deltas = [
+        len(_leading_ws(cur_lines[start + i])) - len(_leading_ws(line))
+        for i, line in enumerate(old_lines)
+        if line.strip()
+    ]
+    if not legacy_json and len(set(deltas)) != 1:
+        return None
+    delta = deltas[0]
     matched_slice = cur_lines_keep[start : start + window]
     eol = "\r\n" if any(line.endswith("\r\n") for line in matched_slice) else "\n"
     last_has_eol = matched_slice[-1].endswith(("\r\n", "\n"))
-    new_lines = new.replace("\r\n", "\n").splitlines()
     reindented: list[str] = []
     for i, line in enumerate(new_lines):
         if line.strip():
-            lead = max(0, (len(line) - len(line.lstrip(" "))) + delta)
+            lead = len(_leading_ws(line)) + delta
+            if lead < 0:
+                if not legacy_json:
+                    return None
+                lead = 0
             body = (" " * lead) + line.lstrip(" ")
         else:
             body = ""
@@ -382,15 +406,17 @@ def stage_edits(root: Path, payload: object, allowed_files: Sequence[str]) -> St
             if count == 0 and "\r\n" in current and "\r" not in old and "\n" in old:
                 snippet = old.replace("\n", "\r\n")
                 count = current.count(snippet)
-            if count == 0 and target.suffix.lower() == ".json":
-                candidate = _apply_json_indent_fallback(current, old, new)
+            if count == 0:
+                is_json = target.suffix.lower() == ".json"
+                candidate = _apply_uniform_indent_fallback(current, old, new, legacy_json=is_json)
                 if candidate is not None:
-                    try:
-                        json.loads(candidate)
-                    except ValueError as exc:
-                        raise EditError(
-                            f"edit[{idx}] JSON indentation fallback produced invalid JSON in {item['path']}: {exc}"
-                        ) from exc
+                    if is_json:
+                        try:
+                            json.loads(candidate)
+                        except ValueError as exc:
+                            raise EditError(
+                                f"edit[{idx}] JSON indentation fallback produced invalid JSON in {item['path']}: {exc}"
+                            ) from exc
                     staged[target] = candidate
                     continue
             if count != 1:
