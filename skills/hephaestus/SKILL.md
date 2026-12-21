@@ -62,6 +62,8 @@ More `edit` flags:
 - Copy `old` from raw file text, without the `N: ` line-number prefixes. If `old` matches 0 times,
   `detail` may add a hint that the prefixes were included or that indentation/whitespace differs near
   specific lines.
+- Review indentation changes in the preview. A unique whole-line block may match after shifting
+  leading spaces. Preserve trailing whitespace and treat lone carriage returns as content.
 
 ## Exit codes
 
@@ -77,6 +79,9 @@ With `--json`, stdout holds a receipt with `status`, `edits_applied`, `files_cha
 `reasoning_effort`. On `model_error` and `rejected` outcomes the receipt keeps the model-call
 telemetry collected so far; an HTTP 4xx/5xx error puts a sanitized snippet of the error body
 (at most 240 characters, secrets and URLs redacted) into `detail`.
+
+On `incomplete_rollback`, inspect `commit_sha`, `residual_paths` and the index before retrying.
+Leave unrelated hook changes intact.
 
 If exit 3 comes with a `detail` saying the model exhausted its token budget or the output was
 truncated (`finish_reason='length'` or `done_reason='length'`), the model spent its output budget
