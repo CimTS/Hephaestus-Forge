@@ -46,13 +46,20 @@ hephaestus apply --edits edits.json --allow calc.py --patch-out /tmp/change.patc
 ```
 
 The model sees the goal, the list of allowed files, and the current contents of the existing allowed
-files with `N: ` line-number prefixes (up to 24 KiB per file and 48 KiB in total; larger files are
-listed as omitted). Allowed files that do not exist yet are listed as creatable. Existing empty
-0-byte files are shown as `(empty 0-byte file)`. Files passed with `--context` are added in a separate
-read-only reference section (see [`--context`](#read-only-context-files---context)).
+files with `N: ` line-number prefixes. By default the preload budget is 24 KiB per file and 48 KiB in
+total; `--num-ctx` and `--max-preload-bytes` can raise or replace that budget (see
+[`--num-ctx`](#reasoning-and-generation-options) and [`--max-preload-bytes`](#commands)). An existing
+allowed file that exceeds the per-file limit, or that would push the allowed-file total over the
+budget, fails fast with exit 2 before any model call. Allowed files that do not exist yet are listed
+as creatable. Existing empty 0-byte files are shown as `(empty 0-byte file)`. Files passed with
+`--context` are added in a separate read-only reference section and share the same budget: they use
+whatever remains after the allowed files are loaded (see
+[`--context`](#read-only-context-files---context)). Context files that do not fit are omitted from
+the prompt; they do not fail the run.
 
 The goal can be given inline with `--goal TEXT` or read from a file (or stdin) with
-`--goal-file FILE`; exactly one of the two is required.
+`--goal-file FILE`; exactly one of the two is required. Both forms must be non-empty, contain no NUL
+bytes, and be at most 256 KiB.
 
 ### Edit format
 
@@ -69,7 +76,7 @@ The goal can be given inline with `--goal TEXT` or read from a file (or stdin) w
   original permissions are kept). It cannot overwrite an existing non-empty file and cannot be
   combined with `old`/`new`.
 - Copy `old` from the raw file without the `N: ` line numbers shown in the prompt. Exact matches
-  take priority over [line-ending and indentation adjustments](#line-endings-and-mismatch-hints).
+  take priority over [line-ending and indentation adjustments](#line-endings-indentation-fallback-and-mismatch-hints).
 - At most 32 edits per call. Return one JSON object. Markdown fences and plain surrounding prose
   are accepted. Keep brackets and braces inside the object. Arrays and competing edit blocks are rejected.
 
@@ -80,8 +87,8 @@ The goal can be given inline with `--goal TEXT` or read from a file (or stdin) w
 | Option | Meaning |
 |---|---|
 | `--repo PATH` | Path inside the git repository to edit (default: `.`). Edits are resolved against the repository top level. |
-| `--goal TEXT` | Plain-English description of the change. Give exactly one of `--goal` or `--goal-file`. |
-| `--goal-file FILE` | Read the change description from FILE, or from stdin with `-`. Mutually exclusive with `--goal`. The text must be valid UTF-8, non-empty, contain no NUL bytes, and be at most 256 KiB; otherwise the command exits 2. The whole text is sent to the model; the commit message uses its first 60 characters with whitespace collapsed. |
+| `--goal TEXT` | Plain-English description of the change. Give exactly one of `--goal` or `--goal-file`. The text must be non-empty, contain no NUL bytes, and be at most 256 KiB; otherwise the command exits 2. |
+| `--goal-file FILE` | Read the change description from FILE, or from stdin with `-`. Mutually exclusive with `--goal`. FILE must be a regular file (FIFOs and devices are refused). The text must be valid UTF-8, non-empty, contain no NUL bytes, and be at most 256 KiB; otherwise the command exits 2. The whole text is sent to the model; the commit message uses its first 60 characters with whitespace collapsed. |
 | `--context PATH [PATH ...]` | Repository-relative read-only reference files to preload into the prompt. They are never editable (see below). |
 | `--allow PATH [PATH ...]` | Required. Repository-relative files the edits may touch. |
 | `--model-url URL` | Required. `http://` base URL with an explicit port. A URL ending in `/v1` or `/v1/chat/completions` uses the OpenAI-compatible API; anything else uses native Ollama `/api/chat`. |
@@ -89,7 +96,8 @@ The goal can be given inline with `--goal TEXT` or read from a file (or stdin) w
 | `--no-think` | Send `"think": false` to native Ollama. Has no effect on OpenAI-compatible endpoints. |
 | `--reasoning-effort {low,medium,high,xhigh}` | Reasoning effort level for OpenAI-compatible reasoning models. Default: not sent. |
 | `--max-tokens N` | Maximum completion tokens (OpenAI `max_tokens` / Ollama `options.num_predict`). Must be a positive integer. Default: not sent, except on OpenAI-compatible endpoints when `--reasoning-effort` is set (see below). |
-| `--num-ctx N` | Context window size for native Ollama endpoints (`options.num_ctx`). Must be a positive integer. Default: not sent. Not sent to OpenAI-compatible endpoints. |
+| `--num-ctx N` | Context window size in tokens. Must be a positive integer. Default: not sent. Sent as `options.num_ctx` to native Ollama; not sent to OpenAI-compatible endpoints. Also sizes the preload budget and, on OpenAI-compatible endpoints with `--reasoning-effort`, the derived reasoning `max_tokens` (see below). |
+| `--max-preload-bytes N` | Maximum total bytes of preloaded `--allow` and `--context` files. Must be a positive integer. Overrides both the default 24 KiB / 48 KiB limits and any budget derived from `--num-ctx`. The same value is used as the per-file and total cap. |
 | `--temperature FLOAT` | Sampling temperature (default: `0.0`). Must be a non-negative finite number. |
 | `--allow-lan` | Also allow private LAN / link-local / unique-local IP addresses (see below). |
 | `--timeout SEC` | Model request timeout in seconds (default: 300). |
@@ -107,9 +115,11 @@ an interface, or a test helper) without being allowed to change them.
   contain `..` or a `.git` component, and must not be symlinks. Each one must be an existing regular
   file; a missing file, directory, symlink, or path escaping the repository exits 2.
 - Context files that are not also in `--allow` are shown under a separate
-  `## Reference files (read-only — do NOT edit)` section, with the same `N: ` line-number prefixes and
-  the same preload limits (24 KiB per file, 48 KiB in total, counted separately from the allowed
-  files). A path given in both `--allow` and `--context` is treated as an allowed file.
+  `## Reference files (read-only — do NOT edit)` section, with the same `N: ` line-number prefixes.
+  They share one preload budget with the allowed files: allowed files are loaded first, then context
+  files use the remaining bytes (and the same per-file cap, further limited by whatever remains).
+  A context file that does not fit is listed as omitted rather than failing the run. A path given in
+  both `--allow` and `--context` is treated as an allowed file.
 - Context files are **never added to `--allow`**. If the model returns an edit for a context-only
   file, the edit set is rejected as `path not in --allow list` (exit 1).
 - Context files are part of the concurrent-change snapshot, so a context file modified during the
@@ -119,11 +129,22 @@ an interface, or a test helper) without being allowed to change them.
 
 | Option | OpenAI-compatible endpoint | Native Ollama endpoint |
 |---|---|---|
-| `--reasoning-effort LEVEL` | Sends `"reasoning_effort": LEVEL` and `"chat_template_kwargs": {"reasoning_effort": LEVEL}`. If `--max-tokens` is not given, also sends `"max_tokens": 4096`. | Not sent in the request (only recorded in `metrics`). |
+| `--reasoning-effort LEVEL` | Sends `"reasoning_effort": LEVEL` and `"chat_template_kwargs": {"reasoning_effort": LEVEL}`. If `--max-tokens` is not given, also sends a derived `max_tokens`: `4096` when `--num-ctx` is omitted, otherwise the remaining context after the estimated prompt and a safety margin. | Not sent in the request (only recorded in `metrics`). |
 | `--max-tokens N` | Sends `"max_tokens": N`. | Sends `"options": {"num_predict": N}`. |
-| `--num-ctx N` | Not sent. | Sends `"options": {"num_ctx": N}`. |
+| `--num-ctx N` | Not sent. Still sizes the preload budget and, with `--reasoning-effort` and no `--max-tokens`, the derived `max_tokens`. | Sends `"options": {"num_ctx": N}`. Also sizes the preload budget. |
 | `--temperature FLOAT` | Sends `"temperature"` (default `0`). | Sends `options.temperature` (default `0`). |
 | `--no-think` | No effect. | Sends `"think": false`. |
+
+Without `--num-ctx` and without `--max-preload-bytes`, preloading uses 24 KiB per file and 48 KiB in
+total. With `--num-ctx N` and without `--max-preload-bytes`, the preload budget is derived from the
+remaining context after reserving output tokens (`--max-tokens` if given, otherwise `N // 4`) and
+prompt overhead, at 3 bytes per token; the derived per-file and total caps are equal.
+`--max-preload-bytes` overrides both the default and the `--num-ctx` derived budget.
+
+The `4096` reasoning `max_tokens` default applies only on OpenAI-compatible endpoints when
+`--reasoning-effort` is set, `--max-tokens` is omitted, and `--num-ctx` is omitted. An explicit
+`--max-tokens` always wins. Without `--reasoning-effort`, OpenAI-compatible requests omit
+`max_tokens` unless `--max-tokens` is given.
 
 Reasoning models can spend their whole output budget on reasoning and return nothing usable. When
 that happens, Hephaestus reports it explicitly instead of a generic parse error:
@@ -136,7 +157,7 @@ that happens, Hephaestus reports it explicitly instead of a generic parse error:
   `"length"`: exit 3, `detail` is
   `model output was truncated (finish_reason='length', tokens_output=N) and did not form a valid JSON object; increase --max-tokens or lower --reasoning-effort`.
 
-### Line endings and mismatch hints
+### Line endings, indentation fallback, and mismatch hints
 
 - **CRLF files.** If `old` does not match and the file contains CRLF line endings, a multi-line
   `old` that uses LF (`\n`) and no `\r` is retried with its line endings converted to CRLF. If that
@@ -144,12 +165,14 @@ that happens, Hephaestus reports it explicitly instead of a generic parse error:
   endings (unless `new` already contains `\r`). If it occurs more than once, the edit is rejected.
   In a pure CRLF file, an exact match also converts LF in `new` to CRLF when `new` contains no
   `\r`. Untouched lines keep their original bytes.
-- **Indentation.** If neither form matches, Forge looks for a single block of whole lines
+- **Indentation.** If neither form matches, Hephaestus looks for a single block of whole lines
   after trimming whitespace. For non-JSON files only a uniform shift of leading spaces is
   allowed. Trailing spaces must match and the replacement cannot shift left past column zero.
   JSON uses the first nonblank line's shift, clamps at column zero and requires the result
   to parse. Indentation with tabs is refused in this fallback. Only LF and CRLF separate lines.
-- **Mismatch hints.** When `old` matches 0 times, the rejection message may add a hint:
+  Exact matches are always preferred.
+- **Mismatch hints.** When `old` matches 0 times and the fallback does not apply, the rejection
+  message may add a hint:
   - `; hint: 'old' appears to include 'N: ' line-number prefixes from the prompt — omit them and copy raw file text`
   - `; hint: whitespace/indentation differs near line N (copy exact indentation and spacing)`
     (or `near lines N, M, ...`, listing up to three candidate lines), when the snippet matches the
@@ -162,9 +185,9 @@ Applies a saved JSON edit set with exactly the same validation, with no model ca
 | Option | Meaning |
 |---|---|
 | `--repo PATH` | Path inside the git repository (default: `.`). |
-| `--edits FILE` | Required. JSON file containing `{"edits": [...]}`. |
+| `--edits FILE` | Required. JSON file containing `{"edits": [...]}`. Must be a regular file (FIFOs and devices are refused). |
 | `--allow PATH [PATH ...]` | Required. Repository-relative files the edits may touch. |
-| `--goal TEXT` | Summary used in the commit message (default: `apply edits`). |
+| `--goal TEXT` | Summary used in the commit message (default: `apply edits`). Must contain no NUL bytes and be at most 256 KiB. |
 | `--dry-run`, `--no-commit`, `--patch-out FILE`, `--json` | Same as for `edit`. |
 
 `hephaestus --version` prints the version.
@@ -261,7 +284,8 @@ was committed; `patch_out` is the path written by `--patch-out` or `null`. For `
   model host must be given by IP address.
 - Requests never use environment proxy settings and never follow redirects.
 - **Scope.** Every edited path must be in the `--allow` list.
-- **Paths.** Absolute paths, `..` components, any path with a `.git` component, paths escaping the
+- **Paths.** Absolute paths, `..` components, any path with a `.git` component (matched
+  case-insensitively, including aliases such as `.GIT`, `.git.`, and `git~1`), paths escaping the
   repository, and symlinks (the target itself or any parent directory) are refused.
 - **Unique match.** An ambiguous snippet rejects the whole batch, including overlapping matches.
 - **Validate before writing.** All edits are checked and simulated in memory before any file is
@@ -284,7 +308,9 @@ was committed; `patch_out` is the path written by `--patch-out` or `null`. For `
 - Single-shot: one model call, no retries, no test runs, no repository exploration. If the model
   returns bad edits, the command exits 1 or 3 and the caller decides whether to try again.
 - Only valid UTF-8 text files without NUL bytes are supported across both `edit` and `apply` (unpaired
-  surrogates and NUL bytes are rejected before any filesystem write); edits replace exact text (no fuzzy matching).
+  surrogates and NUL bytes are rejected before any filesystem write). Edits prefer an exact `old`
+  match; the only automatic relaxations are the CRLF retry and the strict uniform-indentation
+  fallback described above.
 - Files cannot be deleted or renamed.
 - `--no-think` only affects native Ollama; thinking output from other servers is not stripped.
 - Plain `http://` only; `https://` URLs are refused.

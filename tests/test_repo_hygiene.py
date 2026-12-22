@@ -35,6 +35,7 @@ LAN_LITERAL_RE = re.compile(r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,
                             r"172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b")
 
 PUBLIC_REPO_SLUGS = ("CimTS/Hephaestus-Forge", "CimTS/Mark-III-Gate")
+PUBLIC_COPYRIGHT_OWNER = "CimTS"
 
 
 def repo_files() -> list[Path]:
@@ -50,6 +51,7 @@ def repo_files() -> list[Path]:
 def scan(text: str) -> list[str]:
     for slug in PUBLIC_REPO_SLUGS:
         text = text.replace(slug, "")
+    text = re.sub(rf"\b{re.escape(PUBLIC_COPYRIGHT_OWNER)}\b", "", text)
     low = text.lower()
     hits = [t for t in FORBIDDEN_SUBSTRINGS if t.lower() in low]
     hits += [w for w in FORBIDDEN_WORDS if re.search(rf"\b{re.escape(w)}\b", text)]
@@ -123,5 +125,6 @@ def test_skill_frontmatter():
     assert m, "missing YAML frontmatter"
     fields = dict(line.split(": ", 1) for line in m.group(1).splitlines())
     assert fields["name"] == "hephaestus"
+    assert fields["license"] == "Apache-2.0"
     assert len(fields["description"]) > 40
     assert "hephaestus edit" in text and "hephaestus apply" in text

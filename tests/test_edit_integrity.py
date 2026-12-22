@@ -26,7 +26,8 @@ class ApplyIntegrity(unittest.TestCase):
 
     def git(self, *args):
         return subprocess.run(
-            ["git", "-C", self.repo, *args], check=True, capture_output=True, timeout=10,
+            ["git", "-C", self.repo, "-c", "commit.gpgsign=false", *args],
+            check=True, capture_output=True, timeout=10,
         ).stdout
 
     def baseline(self, files):

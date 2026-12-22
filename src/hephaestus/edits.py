@@ -15,6 +15,22 @@ from hephaestus import gitutil
 
 MAX_EDITS = 32
 _LINE_NUM_PREFIX_RE = re.compile(r"^\d+: ")
+_GIT_SHORT_NAME_RE = re.compile(r"^\.?git~\d+$", re.IGNORECASE)
+
+
+def is_git_metadata_part(part: str) -> bool:
+    """True for `.git` and platform aliases such as `.GIT`, `.git.`, and `git~1`."""
+    stripped = part.rstrip(" .")
+    if stripped.lower() == ".git":
+        return True
+    return _GIT_SHORT_NAME_RE.fullmatch(stripped) is not None
+
+
+def default_create_mode() -> int:
+    """Permission bits for a newly created regular file: 0o666 with the process umask cleared."""
+    mask = os.umask(0)
+    os.umask(mask)
+    return 0o666 & ~mask
 
 
 class EditError(ValueError):
@@ -53,7 +69,7 @@ def normalize_allowlist(root: Path, allowed: Sequence[str]) -> tuple[str, ...]:
         parts = tuple(part for part in p.parts if part != ".")
         if not parts:
             raise EditError(f"invalid --allow path: {raw!r}")
-        if ".git" in parts:
+        if any(is_git_metadata_part(part) for part in parts):
             raise EditError(f"invalid --allow path inside .git: {raw!r}")
         norm = "/".join(parts)
         if norm not in out:
@@ -77,7 +93,7 @@ def normalize_context_paths(root: Path, paths: Sequence[str]) -> tuple[str, ...]
         parts = tuple(part for part in p.parts if part != ".")
         if not parts:
             raise EditError(f"invalid --context path: {raw!r}")
-        if ".git" in parts:
+        if any(is_git_metadata_part(part) for part in parts):
             raise EditError(f"invalid --context path inside .git: {raw!r}")
         norm = "/".join(parts)
         cur = root
@@ -104,7 +120,7 @@ def safe_target_path(root: Path, rel: str, allowed_files: Sequence[str]) -> Path
     parts = tuple(part for part in PurePosixPath(clean).parts if part != ".")
     if not clean or clean.startswith("/") or Path(clean).is_absolute() or not parts or ".." in parts:
         raise EditError(f"unsafe path: {rel!r}")
-    if ".git" in parts:
+    if any(is_git_metadata_part(part) for part in parts):
         raise EditError(f"refused edit inside .git: {rel!r}")
     norm = "/".join(parts)
     if norm not in set(allowed_files):
@@ -516,8 +532,7 @@ def _write_temp_sibling(target: Path, data: bytes, mode: int | None) -> Path:
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
-        if mode is not None:
-            os.chmod(tmp, mode)
+        os.chmod(tmp, default_create_mode() if mode is None else mode)
     except Exception:
         tmp.unlink(missing_ok=True)
         raise

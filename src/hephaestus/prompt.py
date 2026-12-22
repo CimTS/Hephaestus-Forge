@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from pathlib import Path
 
-from hephaestus.edits import MAX_EDITS, file_lines
+from hephaestus.edits import MAX_EDITS, file_lines, is_git_metadata_part
 
 PRELOAD_MAX_FILE_BYTES = 24 * 1024
 PRELOAD_MAX_TOTAL_BYTES = 48 * 1024
@@ -118,7 +118,7 @@ def _preload_files_with_usage(
         parts = Path(rel).parts
         if not rel or rel.startswith("/") or not parts or ".." in parts:
             continue
-        if ".git" in parts:
+        if any(is_git_metadata_part(part) for part in parts):
             continue
         norm = Path(*parts).as_posix()
         if norm in seen:
