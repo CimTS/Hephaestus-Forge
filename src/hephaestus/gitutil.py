@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 import stat
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -158,10 +158,11 @@ def restore_index(root: Path, base_head: str | None, files: Sequence[str]) -> No
     """Restore only the listed paths in the git index back to base_head."""
     if not files:
         return
+    paths = [f":(literal){rel}" for rel in files]
     if base_head is not None:
-        git(root, "reset", "-q", base_head, "--", *files)
+        git(root, "reset", "-q", base_head, "--", *paths)
     else:
-        git(root, "rm", "--cached", "-q", "-f", "--ignore-unmatch", "--", *files)
+        git(root, "rm", "--cached", "-q", "-f", "--ignore-unmatch", "--", *paths)
 
 
 def _committed_files(root: Path, base_head: str | None, sha: str) -> list[str]:
@@ -232,95 +233,85 @@ def rollback_head(root: Path, base_head: str | None, landed: str | None) -> None
             git(root, "read-tree", "--empty", check=False)
 
 
-def _rollback_planned_worktree(root: Path, base_head: str | None, planned: Sequence[str]) -> None:
-    """Restore working-tree content of planned paths only; never touch paths outside the plan."""
-    for rel in sorted(set(planned)):
-        target = root / rel
-        in_base = base_head is not None and git(
-            root, "cat-file", "-e", f"{base_head}:{rel}", check=False).returncode == 0
-        if in_base:
-            git(root, "checkout", base_head, "--", rel, check=False)
-        else:
-            if target.is_symlink() or target.is_file():
-                target.unlink(missing_ok=True)
-            cur = target.parent
-            while cur != root and cur.is_dir() and not any(cur.iterdir()):
-                cur.rmdir()
-                cur = cur.parent
-
-
 def finish_rollback(root: Path, base_head: str | None, planned: Sequence[str], landed: str | None,
-                    reason: str) -> None:
+                    reason: str, restore_worktree: Callable[[], list[str]]) -> None:
     """Roll back HEAD (if this run moved it) and planned paths, then verify the rollback completely.
 
     Raises IncompleteRollback unless HEAD, index and worktree are all back at the pre-run state.
     """
     rollback_head(root, base_head, landed)
+    failed = []
     if head_sha(root) == base_head:
-        _rollback_planned_worktree(root, base_head, planned)
-        restore_index(root, base_head, planned)
+        failed = restore_worktree()
+        try:
+            restore_index(root, base_head, planned)
+        except GitError as exc:
+            # Still inspect the index so the receipt includes any remaining paths.
+            reason += f"; index restore failed: {exc}"
     complete, residual, head = check_rollback(root, base_head)
-    if complete:
+    if complete and not failed:
         return
+    residual = sorted(set(residual) | set(failed))
     base_label = base_head[:12] if base_head is not None else "the unborn HEAD"
     if head == base_head:
         state = f"HEAD is back at {base_label}"
     else:
         state = f"HEAD is still at commit {head[:12] if head else 'none'} (not restored to {base_label})"
-    listed = ", ".join(residual) if residual else "none"
-    raise IncompleteRollback(
-        f"{reason}; rollback incomplete: {state}, but residual paths remain outside the planned "
-        f"scope and were left untouched: {listed}" if residual else
-        f"{reason}; rollback incomplete: {state}",
-        residual, None if head == base_head else head, head == base_head,
-    )
+    if residual:
+        state += f", residual paths: {', '.join(residual)}"
+    raise IncompleteRollback(f"{reason}; rollback incomplete: {state}",
+                             residual, None if head == base_head else head, head == base_head)
 
 
 def commit_files(root: Path, files: Sequence[str], message: str, *,
+                 restore_worktree: Callable[[], list[str]],
                  base_head: str | None = None,
                  expected_bytes: dict[str, bytes] | None = None) -> str:
-    """Stage and commit only the listed files, verifying hooks did not widen scope or mutate content."""
+    """Commit only literal paths. A failed verification uses the same rollback as a failed commit."""
+    paths = [f":(literal){rel}" for rel in files]
+    sha = None
     try:
-        git(root, "add", "--", *files)
-        git(root, *COMMIT_IDENTITY, "commit", "--quiet", "-m", message, "--", *files)
+        git(root, "add", "--", *paths)
+        git(root, *COMMIT_IDENTITY, "commit", "--quiet", "-m", message, "--", *paths)
+        sha = head_sha(root)
+        if sha is None:
+            raise GitError("commit did not produce a HEAD")
+        if expected_bytes is not None:
+            _verify_commit(root, base_head, sha, files, expected_bytes)
     except (GitError, ValueError) as exc:
-        landed = head_sha(root)
+        landed = sha or head_sha(root)
         finish_rollback(root, base_head, files, landed if landed != base_head else None,
-                        f"commit failed: {exc}")
+                        f"commit failed: {exc}", restore_worktree)
         if isinstance(exc, GitError):
             raise
         raise GitError(f"commit failed: {exc}") from exc
-    sha = head_sha(root)
-    if sha is None:
-        raise GitError("commit did not produce a HEAD")
-
-    if expected_bytes is not None:
-        planned = sorted(files)
-        committed = _committed_files(root, base_head, sha)
-        problems: list[str] = []
-        if committed != planned:
-            extra = sorted(set(committed) - set(planned))
-            missing = sorted(set(planned) - set(committed))
-            if extra:
-                problems.append(f"unexpected committed files: {', '.join(extra)}")
-            if missing:
-                problems.append(f"missing planned files: {', '.join(missing)}")
-        else:
-            mutated = [
-                rel for rel in planned
-                if git_bytes(root, "show", f"{sha}:{rel}").stdout != expected_bytes[rel]
-            ]
-            if mutated:
-                problems.append(f"committed content differed from planned edits: {', '.join(mutated)}")
-        if git(root, "status", "--porcelain", "--untracked-files=all").stdout.strip():
-            problems.append("working tree or index left dirty after commit")
-
-        if problems:
-            reason = f"commit rejected: git hook diverged from planned scope ({'; '.join(problems)})"
-            finish_rollback(root, base_head, planned, sha, reason)
-            base_label = base_head[:12] if base_head is not None else "unborn HEAD"
-            raise GitError(f"{reason}; rolled back to {base_label}")
     return sha
+
+
+def _verify_commit(root: Path, base_head: str | None, sha: str, files: Sequence[str],
+                   expected_bytes: dict[str, bytes]) -> None:
+    planned = sorted(files)
+    committed = _committed_files(root, base_head, sha)
+    problems: list[str] = []
+    if committed != planned:
+        extra = sorted(set(committed) - set(planned))
+        missing = sorted(set(planned) - set(committed))
+        if extra:
+            problems.append(f"unexpected committed files: {', '.join(extra)}")
+        if missing:
+            problems.append(f"missing planned files: {', '.join(missing)}")
+    else:
+        mutated = [
+            rel for rel in planned
+            if git_bytes(root, "show", f"{sha}:{rel}").stdout != expected_bytes[rel]
+        ]
+        if mutated:
+            problems.append(f"committed content differed from planned edits: {', '.join(mutated)}")
+    if git(root, "status", "--porcelain", "--untracked-files=all").stdout.strip():
+        problems.append("working tree or index left dirty after commit")
+
+    if problems:
+        raise GitError(f"commit rejected: git hook diverged from planned scope ({'; '.join(problems)})")
 
 
 def commit_message(goal: str) -> str:

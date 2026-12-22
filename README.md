@@ -70,18 +70,15 @@ bytes, and be at most 256 KiB.
 ]}
 ```
 
-- `old`/`new` replaces an exact snippet in an existing file; `old` must occur exactly once at the
-  point the edit is applied. Several edits to the same file are applied in order, each against the
-  result of the previous one.
+- `old`/`new` replaces a unique snippet in an existing file. Edits to the same file run in order,
+  each against the result of the previous one.
 - `content` creates a file that does not exist yet, or fills an existing empty 0-byte file (its
   original permissions are kept). It cannot overwrite an existing non-empty file and cannot be
   combined with `old`/`new`.
-- `old` must be copied from the raw file text, without the `N: ` line-number prefixes shown in the
-  prompt. Matching is exact first. If that fails, a multi-line `old` written with LF line endings
-  also matches a CRLF file, and a strict uniform-indentation fallback may apply (see
-  [Line endings, indentation fallback, and mismatch hints](#line-endings-indentation-fallback-and-mismatch-hints)).
-- At most 32 edits per call. Model output wrapped in a Markdown code fence or surrounded by prose is
-  accepted if it contains one JSON object.
+- Copy `old` from the raw file without the `N: ` line numbers shown in the prompt. Exact matches
+  take priority over [line-ending and indentation adjustments](#line-endings-indentation-fallback-and-mismatch-hints).
+- At most 32 edits per call. Return one JSON object. Markdown fences and plain surrounding prose
+  are accepted. Keep brackets and braces inside the object. Arrays and competing edit blocks are rejected.
 
 ## Commands
 
@@ -166,17 +163,14 @@ that happens, Hephaestus reports it explicitly instead of a generic parse error:
   `old` that uses LF (`\n`) and no `\r` is retried with its line endings converted to CRLF. If that
   converted snippet occurs exactly once, the edit is applied and `new` is written with CRLF line
   endings (unless `new` already contains `\r`). If it occurs more than once, the edit is rejected.
-  A single-line `old` that matches exactly once in a file that uses only CRLF line endings also gets
-  its `new` converted to CRLF when `new` contains LF and no `\r`. Untouched lines keep their original
-  bytes.
-- **Uniform indentation fallback.** If `old` still matches 0 times, Hephaestus may apply a strict
-  fallback on any text file: each line of `old` is compared after stripping leading and trailing
-  whitespace, and that stripped window must occur exactly once in the file. Every non-empty line of
-  `old` must then share one indent shift relative to the matched file lines. Leading tabs in the
-  matched file lines, in `old`, or in `new` reject the fallback. For non-JSON files, a replacement
-  line that would be pushed below column zero also rejects it. `.json` files keep a historical
-  variant: the shift is taken from the first non-empty line, an underflowing line is clamped to
-  column zero, and the rewritten file must still parse as JSON. Exact matches are always preferred.
+  In a pure CRLF file, an exact match also converts LF in `new` to CRLF when `new` contains no
+  `\r`. Untouched lines keep their original bytes.
+- **Indentation.** If neither form matches, Hephaestus looks for a single block of whole lines
+  after trimming whitespace. For non-JSON files only a uniform shift of leading spaces is
+  allowed. Trailing spaces must match and the replacement cannot shift left past column zero.
+  JSON uses the first nonblank line's shift, clamps at column zero and requires the result
+  to parse. Indentation with tabs is refused in this fallback. Only LF and CRLF separate lines.
+  Exact matches are always preferred.
 - **Mismatch hints.** When `old` matches 0 times and the fallback does not apply, the rejection
   message may add a hint:
   - `; hint: 'old' appears to include 'N: ' line-number prefixes from the prompt — omit them and copy raw file text`
@@ -215,7 +209,9 @@ disabled. After every commit, the committed file set, committed bytes, and post-
 status are checked, so hook divergence is caught. This also applies to the first commit in a
 repository whose `HEAD` is still unborn (no commits yet).
 
-When a commit fails or is rejected, only `HEAD` and the planned (`--allow`) paths are rolled back.
+When a commit fails, is rejected or cannot be verified, Forge restores the planned files from
+their saved bytes and permissions. Git receives literal paths, including names containing brackets
+or starting with a colon. Cleanup removes only empty directories created by this run.
 Hephaestus never runs `git reset --hard` or `git clean`, and never deletes or reverts files outside
 its planned scope, because a hook's side effects on other files cannot be told apart from other work.
 
@@ -225,10 +221,11 @@ A rollback is reported as complete only after all three checks pass:
 2. `git diff --cached --name-only` is empty (the index matches `HEAD`),
 3. `git status --porcelain --untracked-files=all` is empty.
 
-If any check fails, for example because a hook modified, staged, or created a file outside the plan,
-the command exits 2 with `status: "incomplete_rollback"`. The JSON receipt then includes
-`residual_paths`, the sorted list of paths still dirty, staged, or untracked, and `detail` says the
-rollback was incomplete and names those paths. `commit_sha` is `null` if `HEAD` was restored, or the
+If a planned file cannot be restored or any check fails, the command exits 2 with
+`status: "incomplete_rollback"`. For example, a hook may have changed files outside the plan.
+The JSON receipt lists failed restorations and any dirty, staged or untracked paths in
+`residual_paths`, sorted by name. The `detail` field describes the failure.
+`commit_sha` is `null` if `HEAD` was restored, or the
 actual current commit SHA if `HEAD` could not be restored. In that case `edits_applied` and
 `files_changed` describe the landed commit. Inspect and clean up the residual paths yourself before
 re-running.
@@ -290,7 +287,7 @@ was committed; `patch_out` is the path written by `--patch-out` or `null`. For `
 - **Paths.** Absolute paths, `..` components, any path with a `.git` component (matched
   case-insensitively, including aliases such as `.GIT`, `.git.`, and `git~1`), paths escaping the
   repository, and symlinks (the target itself or any parent directory) are refused.
-- **Exact-once.** Each `old` must match exactly once; otherwise the whole edit set is rejected.
+- **Unique match.** An ambiguous snippet rejects the whole batch, including overlapping matches.
 - **Validate before writing.** All edits are checked and simulated in memory before any file is
   touched.
 - **Atomic writes.** Files are written through temporary siblings and replaced. If any write fails,
