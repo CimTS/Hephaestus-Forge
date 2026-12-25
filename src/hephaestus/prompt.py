@@ -19,6 +19,8 @@ SYSTEM_PROMPT = (
     "- To create a new file that does not exist yet (or populate an existing empty 0-byte file), omit 'old' and 'new' "
     "and provide 'content' instead:\n"
     '  {"path": "path/to/new_file", "content": "full file contents"}\n'
+    "- To delete an existing file, omit 'old', 'new', and 'content' and set 'delete' to true:\n"
+    '  {"path": "path/to/file", "delete": true}\n'
     "- Only touch files listed in the Allowed files section.\n"
     "- Make the smallest, cleanest change that satisfies the Goal.\n"
     f"- Return at most {MAX_EDITS} edits.\n"
@@ -254,8 +256,8 @@ def build_user_prompt(
         lines += ["", "## Target files (already loaded)",
                   ("These allowed files are shown below with a 'N: ' line-number prefix on each line. "
                    "Copy exact file text without the leading 'N: ' prefix. For existing non-empty files, "
-                   "always use 'old'/'new' edits (never 'content'). For existing empty 0-byte files, "
-                   "use a 'content' edit."),
+                   "use 'old'/'new' edits to modify (never 'content') or '\"delete\": true' to delete the file. "
+                   "For existing empty 0-byte files, use a 'content' edit or '\"delete\": true'."),
                   "", preloaded]
     if context_preloaded:
         lines += ["", "## Reference files (read-only — do NOT edit)",

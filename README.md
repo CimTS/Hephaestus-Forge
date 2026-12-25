@@ -66,7 +66,8 @@ bytes, and be at most 256 KiB.
 ```json
 {"edits": [
   {"path": "calc.py", "old": "    return a - b", "new": "    return a + b"},
-  {"path": "tests/test_new.py", "content": "def test_ok():\n    assert True\n"}
+  {"path": "tests/test_new.py", "content": "def test_ok():\n    assert True\n"},
+  {"path": "old_stub.py", "delete": true}
 ]}
 ```
 
@@ -74,7 +75,10 @@ bytes, and be at most 256 KiB.
   each against the result of the previous one.
 - `content` creates a file that does not exist yet, or fills an existing empty 0-byte file (its
   original permissions are kept). It cannot overwrite an existing non-empty file and cannot be
-  combined with `old`/`new`.
+  combined with `old`/`new` or `delete`.
+- `delete: true` removes an existing regular file inside `--allow`. It cannot be combined with
+  `old`/`new` or `content`, cannot target directories or symlinks, and cannot be paired with
+  other edits to the same path in one batch.
 - Copy `old` from the raw file without the `N: ` line numbers shown in the prompt. Exact matches
   take priority over [line-ending and indentation adjustments](#line-endings-indentation-fallback-and-mismatch-hints).
 - At most 32 edits per call. Return one JSON object. Markdown fences and plain surrounding prose

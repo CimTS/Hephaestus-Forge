@@ -266,7 +266,7 @@ def finish_rollback(root: Path, base_head: str | None, planned: Sequence[str], l
 def commit_files(root: Path, files: Sequence[str], message: str, *,
                  restore_worktree: Callable[[], list[str]],
                  base_head: str | None = None,
-                 expected_bytes: dict[str, bytes] | None = None) -> str:
+                 expected_bytes: dict[str, bytes | None] | None = None) -> str:
     """Commit only literal paths. A failed verification uses the same rollback as a failed commit."""
     paths = [f":(literal){rel}" for rel in files]
     sha = None
@@ -289,7 +289,7 @@ def commit_files(root: Path, files: Sequence[str], message: str, *,
 
 
 def _verify_commit(root: Path, base_head: str | None, sha: str, files: Sequence[str],
-                   expected_bytes: dict[str, bytes]) -> None:
+                   expected_bytes: dict[str, bytes | None]) -> None:
     planned = sorted(files)
     committed = _committed_files(root, base_head, sha)
     problems: list[str] = []
@@ -301,10 +301,16 @@ def _verify_commit(root: Path, base_head: str | None, sha: str, files: Sequence[
         if missing:
             problems.append(f"missing planned files: {', '.join(missing)}")
     else:
-        mutated = [
-            rel for rel in planned
-            if git_bytes(root, "show", f"{sha}:{rel}").stdout != expected_bytes[rel]
-        ]
+        mutated: list[str] = []
+        for rel in planned:
+            expected = expected_bytes[rel]
+            if expected is None:
+                if git(root, "cat-file", "-e", f"{sha}:{rel}", check=False).returncode == 0:
+                    mutated.append(rel)
+            else:
+                res = git_bytes(root, "show", f"{sha}:{rel}", check=False)
+                if res.returncode != 0 or res.stdout != expected:
+                    mutated.append(rel)
         if mutated:
             problems.append(f"committed content differed from planned edits: {', '.join(mutated)}")
     if git(root, "status", "--porcelain", "--untracked-files=all").stdout.strip():
