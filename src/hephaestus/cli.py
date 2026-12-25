@@ -418,7 +418,10 @@ def run(args: argparse.Namespace, *, _metrics: dict | None = None) -> tuple[dict
 
     commit_sha = None
     if not args.no_commit:
-        expected_bytes = {t.relative_to(root).as_posix(): staged.staged_bytes[t] for t in staged.changed}
+        expected_bytes = {
+            t.relative_to(root).as_posix(): (None if t in staged.deleted else staged.staged_bytes[t])
+            for t in staged.changed
+        }
         try:
             commit_sha = gitutil.commit_files(
                 root, files, gitutil.commit_message(goal),

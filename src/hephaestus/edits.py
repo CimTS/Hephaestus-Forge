@@ -190,12 +190,14 @@ class StagedEdits:
     staged_bytes: dict[Path, bytes] = field(default_factory=dict)    # target -> validated UTF-8 bytes
     original_bytes: dict[Path, bytes] = field(default_factory=dict)  # target -> original raw bytes
     original_modes: dict[Path, int] = field(default_factory=dict)    # target -> original file mode
+    deleted: set[Path] = field(default_factory=set)                  # targets marked for deletion
     edits: int = 0
     created_dirs: list[Path] = field(default_factory=list)
 
     @property
     def changed(self) -> list[Path]:
-        return [t for t, text in self.staged.items() if self.originals.get(t) != text]
+        modified = [t for t, text in self.staged.items() if self.originals.get(t) != text]
+        return modified + sorted(self.deleted, key=lambda p: p.as_posix())
 
     def files_changed(self) -> list[str]:
         return sorted(t.relative_to(self.root).as_posix() for t in self.changed)
@@ -368,14 +370,37 @@ def stage_edits(root: Path, payload: object, allowed_files: Sequence[str]) -> St
         target = safe_target_path(root, item["path"], allowed_files)
         if target.is_dir():
             raise EditError(f"edit[{idx}] target is a directory: {item['path']}")
+        has_delete = item.get("delete") is not None
         has_content = item.get("content") is not None
         has_old = item.get("old") is not None
         has_new = item.get("new") is not None
+        if has_delete and (has_content or has_old or has_new):
+            raise EditError(f"edit[{idx}] ambiguous: cannot combine 'delete' with 'content' or 'old'/'new'")
         if has_content and (has_old or has_new):
             raise EditError(f"edit[{idx}] ambiguous: cannot combine 'content' with 'old'/'new'")
-        if has_content:
+        if has_delete:
+            if item["delete"] is not True:
+                raise EditError(f"edit[{idx}] 'delete' must be true")
+            if target in result.deleted:
+                raise EditError(f"edit[{idx}] duplicate delete: {item['path']} is already marked for deletion")
+            if target in staged:
+                raise EditError(f"edit[{idx}] cannot delete {item['path']} after modifying it in the same edit batch")
+            if not target.exists():
+                raise EditError(f"edit[{idx}] target file does not exist: {item['path']}")
+            if target.is_symlink() or not target.is_file():
+                raise EditError(f"edit[{idx}] target is not a regular file: {item['path']}")
+            st = target.lstat()
+            result.deleted.add(target)
+            result.original_bytes[target] = target.read_bytes()
+            result.original_modes[target] = stat.S_IMODE(st.st_mode)
+        elif has_content:
             if not isinstance(item["content"], str):
                 raise EditError(f"edit[{idx}] 'content' must be a string")
+            if target in result.deleted:
+                raise EditError(
+                    f"edit[{idx}] cannot create {item['path']} after deleting it in the same edit batch "
+                    "(use 'old'/'new' to modify an existing file)"
+                )
             if target in staged:
                 raise EditError(f"edit[{idx}] duplicate creation: {item['path']} is already staged")
             if target.exists():
@@ -401,6 +426,8 @@ def stage_edits(root: Path, payload: object, allowed_files: Sequence[str]) -> St
                 raise EditError(f"edit[{idx}] requires string 'old' and 'new'")
             _validate_text(item["old"], item["path"])
             _validate_text(item["new"], item["path"])
+            if target in result.deleted:
+                raise EditError(f"edit[{idx}] cannot edit {item['path']} after deleting it in the same edit batch")
             if target in staged:
                 current = staged[target]
             elif target.is_file():
@@ -408,6 +435,8 @@ def stage_edits(root: Path, payload: object, allowed_files: Sequence[str]) -> St
                 result.originals[target] = current
                 result.original_bytes[target] = raw_orig
                 result.original_modes[target] = mode
+            elif target.exists():
+                raise EditError(f"edit[{idx}] target is not a regular file: {item['path']}")
             else:
                 raise EditError(
                     f"edit[{idx}] target file does not exist: {item['path']} "
@@ -448,8 +477,8 @@ def stage_edits(root: Path, payload: object, allowed_files: Sequence[str]) -> St
                 new = new.replace("\n", "\r\n")
             staged[target] = current.replace(snippet, new, 1)
         else:
-            raise EditError(f"edit[{idx}] needs either ('old', 'new') or 'content'")
-    _check_fs_conflicts(root, list(staged))
+            raise EditError(f"edit[{idx}] needs ('old', 'new'), 'content', or 'delete': true")
+    _check_fs_conflicts(root, list(staged) + list(result.deleted))
     for target, text in staged.items():
         rel = target.relative_to(root).as_posix()
         result.staged_bytes[target] = _validate_text(text, rel)
@@ -459,19 +488,28 @@ def stage_edits(root: Path, payload: object, allowed_files: Sequence[str]) -> St
     return result
 
 
-def _clean_git_diff_header(raw: bytes, is_new: bool) -> bytes:
-    """Normalize git diff --no-index header (fix /dev/null a/ prefix and strip index line)."""
+def _clean_git_diff_header(raw: bytes, is_new: bool, is_deleted: bool = False) -> bytes:
+    """Normalize git diff --no-index header (fix /dev/null a/ or b/ prefix and strip index line)."""
     lines = raw.split(b"\n")
     out: list[bytes] = []
     in_header = True
     for idx, line in enumerate(lines):
         if in_header:
-            if idx == 0 and is_new and line.startswith(b"diff --git "):
+            if idx == 0 and line.startswith(b"diff --git "):
                 rest = line[len(b"diff --git "):]
-                if rest.startswith(b'"b/'):
-                    line = b'diff --git "a/' + rest[3:]
-                elif rest.startswith(b"b/"):
-                    line = b"diff --git a/" + rest[2:]
+                if is_new:
+                    if rest.startswith(b'"b/'):
+                        line = b'diff --git "a/' + rest[3:]
+                    elif rest.startswith(b"b/"):
+                        line = b"diff --git a/" + rest[2:]
+                elif is_deleted and len(rest) % 2 == 1:
+                    mid = len(rest) // 2
+                    left, sep, right = rest[:mid], rest[mid : mid + 1], rest[mid + 1 :]
+                    if sep == b" " and left == right:
+                        if right.startswith(b'"a/'):
+                            line = b"diff --git " + left + b' "b/' + right[3:]
+                        elif right.startswith(b"a/"):
+                            line = b"diff --git " + left + b" b/" + right[2:]
             if line.startswith(b"index "):
                 continue
             if line.startswith((b"--- ", b"@@ ")):
@@ -495,34 +533,50 @@ def render_patch(staged: StagedEdits) -> str:
         tmp_root = Path(td)
         for target in sorted(staged.changed, key=lambda p: p.relative_to(staged.root).as_posix()):
             rel = target.relative_to(staged.root).as_posix()
+            is_deleted = target in staged.deleted
             old = staged.originals.get(target)
-            new_bytes = staged.staged_bytes.get(target)
-            if new_bytes is None:
-                new_bytes = _validate_text(staged.staged[target], rel)
-            dst_path = tmp_root / "b" / rel
-            dst_path.parent.mkdir(parents=True, exist_ok=True)
-            dst_path.write_bytes(new_bytes)
-            if old is None:
-                src_arg = "/dev/null"
-            else:
-                old_bytes = staged.original_bytes.get(target)
-                if old_bytes is None:
-                    old_bytes = old.encode("utf-8", errors="strict")
+            if is_deleted:
+                old_bytes = staged.original_bytes[target]
                 src_path = tmp_root / "a" / rel
                 src_path.parent.mkdir(parents=True, exist_ok=True)
                 src_path.write_bytes(old_bytes)
+                if target in staged.original_modes:
+                    os.chmod(src_path, staged.original_modes[target])
                 src_arg = f"a/{rel}"
+                dst_arg = "/dev/null"
+            else:
+                new_bytes = staged.staged_bytes.get(target)
+                if new_bytes is None:
+                    new_bytes = _validate_text(staged.staged[target], rel)
+                dst_path = tmp_root / "b" / rel
+                dst_path.parent.mkdir(parents=True, exist_ok=True)
+                dst_path.write_bytes(new_bytes)
+                if old is None:
+                    src_arg = "/dev/null"
+                else:
+                    old_bytes = staged.original_bytes.get(target)
+                    if old_bytes is None:
+                        old_bytes = old.encode("utf-8", errors="strict")
+                    src_path = tmp_root / "a" / rel
+                    src_path.parent.mkdir(parents=True, exist_ok=True)
+                    src_path.write_bytes(old_bytes)
+                    if target in staged.original_modes:
+                        os.chmod(src_path, staged.original_modes[target])
+                        os.chmod(dst_path, staged.original_modes[target])
+                    src_arg = f"a/{rel}"
+                dst_arg = f"b/{rel}"
             res = gitutil.git_bytes(
                 tmp_root,
                 "diff", "--no-index", "--no-ext-diff", "--no-color",
-                "--src-prefix=", "--dst-prefix=", "--", src_arg, f"b/{rel}",
+                "--src-prefix=", "--dst-prefix=", "--", src_arg, dst_arg,
                 check=False,
                 env=env,
             )
             if res.returncode not in (0, 1):
                 stderr = res.stderr.decode("utf-8", errors="replace").strip()
                 raise EditError(f"failed to render diff for {rel}: {stderr[:200]}")
-            chunks.append(_clean_git_diff_header(res.stdout, is_new=(old is None)))
+            chunks.append(_clean_git_diff_header(res.stdout, is_new=(not is_deleted and old is None),
+                                                 is_deleted=is_deleted))
     return b"".join(chunks).decode("utf-8", errors="strict")
 
 
@@ -547,20 +601,34 @@ def write_staged(staged: StagedEdits) -> None:
     created files/dirs and temp siblings are removed, and rollback failures are surfaced explicitly.
     """
     root = staged.root
-    targets = {t: staged.staged[t] for t in staged.changed}
-    if not targets:
+    write_targets = {t: staged.staged[t] for t in staged.changed if t not in staged.deleted}
+    delete_targets = [t for t in staged.changed if t in staged.deleted]
+    if not write_targets and not delete_targets:
         return
     encoded: dict[Path, bytes] = {}
-    for target, text in targets.items():
+    for target, text in write_targets.items():
         rel = target.relative_to(root).as_posix()
         _verify_no_symlinks(root, target)
         encoded[target] = staged.staged_bytes[target] if target in staged.staged_bytes else _validate_text(text, rel)
+    for target in delete_targets:
+        rel = target.relative_to(root).as_posix()
+        _verify_no_symlinks(root, target)
+        if not target.exists():
+            raise EditError(f"target file does not exist: {rel}")
+        if target.is_dir():
+            raise EditError(f"target is a directory: {rel}")
+        if not target.is_file():
+            raise EditError(f"target is not a regular file: {rel}")
 
     originals: dict[Path, tuple[bytes, int]] = {}
-    for target in targets:
+    for target in (*write_targets, *delete_targets):
         if target.is_file():
-            orig_bytes = staged.original_bytes.get(target, target.read_bytes())
-            orig_mode = staged.original_modes.get(target, stat.S_IMODE(target.stat().st_mode))
+            orig_bytes = staged.original_bytes[target] if target in staged.original_bytes else target.read_bytes()
+            orig_mode = (
+                staged.original_modes[target]
+                if target in staged.original_modes
+                else stat.S_IMODE(target.stat().st_mode)
+            )
             originals[target] = (orig_bytes, orig_mode)
     created_dirs: list[Path] = []
     prepared: list[tuple[Path, Path]] = []
@@ -581,6 +649,10 @@ def write_staged(staged: StagedEdits) -> None:
         for target, tmp in prepared:
             _verify_no_symlinks(root, target)
             os.replace(tmp, target)
+            applied.append(target)
+        for target in delete_targets:
+            _verify_no_symlinks(root, target)
+            target.unlink()
             applied.append(target)
     except Exception as exc:
         rollback_errors: list[str] = []
@@ -623,7 +695,7 @@ def restore_originals(staged: StagedEdits) -> list[str]:
     for target in staged.changed:
         try:
             _verify_no_symlinks(staged.root, target.parent)
-            if staged.originals[target] is None:
+            if target not in staged.deleted and staged.originals.get(target) is None:
                 target.unlink(missing_ok=True)
             else:
                 tmp = _write_temp_sibling(target, staged.original_bytes[target], staged.original_modes[target])
